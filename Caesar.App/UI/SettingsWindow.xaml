@@ -1,0 +1,253 @@
+<Window x:Class="Caesar.App.UI.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Caesar Settings"
+        Width="560"
+        Height="690"
+        WindowStartupLocation="CenterScreen"
+        Background="#111113"
+        Foreground="#F4F4F5"
+        ResizeMode="CanMinimize">
+    <Window.Resources>
+        <Style TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Segoe UI Variable Text, Segoe UI" />
+            <Setter Property="Foreground" Value="#F4F4F5" />
+            <Setter Property="FontSize" Value="13" />
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="#18181B" />
+            <Setter Property="Foreground" Value="#F4F4F5" />
+            <Setter Property="CaretBrush" Value="#F4F4F5" />
+            <Setter Property="BorderBrush" Value="#27272A" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="FontSize" Value="13" />
+        </Style>
+        <Style TargetType="PasswordBox">
+            <Setter Property="Background" Value="#18181B" />
+            <Setter Property="Foreground" Value="#F4F4F5" />
+            <Setter Property="CaretBrush" Value="#F4F4F5" />
+            <Setter Property="BorderBrush" Value="#27272A" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="FontSize" Value="13" />
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="#18181B" />
+            <Setter Property="Foreground" Value="#111113" />
+            <Setter Property="Padding" Value="8,6" />
+            <Setter Property="FontSize" Value="13" />
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#D4D4D8" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Margin" Value="0,6,0,0" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+            <StackPanel Margin="0,0,8,0">
+                <TextBlock Text="Caesar Settings" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,16" />
+
+                <!-- Gemini API -->
+                <TextBlock Text="GEMINI API &amp; MODELS" FontSize="11" Foreground="#A1A1AA" FontWeight="SemiBold" Margin="0,0,0,8" />
+                <Border Background="#18181B" BorderBrush="#27272A" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,0,16">
+                    <StackPanel>
+                        <TextBlock Text="Gemini API Key" Margin="0,0,0,6" />
+                        <PasswordBox x:Name="ApiKeyBox" />
+                        <TextBlock x:Name="EnvKeyHintText" FontSize="11" Foreground="#A1A1AA" Margin="0,6,0,12" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Live Voice + Vision Model" Margin="0,0,0,6" />
+                                <ComboBox x:Name="LiveModelBox" IsEditable="True">
+                                    <ComboBoxItem Content="gemini-live-1" />
+                                    <ComboBoxItem Content="gemini-4-live" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Precision Grounding Model" Margin="0,0,0,6" />
+                                <ComboBox x:Name="VisionModelBox" IsEditable="True">
+                                    <ComboBoxItem Content="gemini-3.5-flash-lite" />
+                                    <ComboBoxItem Content="gemini-3.8-flash" />
+                                    <ComboBoxItem Content="gemini-4-hydrogen" />
+                                </ComboBox>
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Caesar Voice" Margin="0,0,0,6" />
+                                <ComboBox x:Name="VoiceBox" IsEditable="True">
+                                    <ComboBoxItem Content="Charon" />
+                                    <ComboBoxItem Content="Fenrir" />
+                                    <ComboBoxItem Content="Puck" />
+                                    <ComboBoxItem Content="Fola" />
+                                    <ComboBoxItem Content="Kore" />
+                                    <ComboBoxItem Content="Aoede" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Voice Response Speed (VAD)" Margin="0,0,0,6" />
+                                <ComboBox x:Name="VadSpeedBox">
+                                    <ComboBoxItem Content="Snappy" />
+                                    <ComboBoxItem Content="Balanced" />
+                                </ComboBox>
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Autonomous Reasoning Brain (System 2)" Margin="0,0,0,6" />
+                                <ComboBox x:Name="PlannerModelBox" IsEditable="True">
+                                    <ComboBoxItem Content="gemini-4-hydrogen" />
+                                    <ComboBoxItem Content="gemini-3.8-flash" />
+                                    <ComboBoxItem Content="gemini-4-neon" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Live Thinking Level" Margin="0,0,0,6" />
+                                <ComboBox x:Name="ThinkingBox">
+                                    <ComboBoxItem Content="MINIMAL" />
+                                    <ComboBoxItem Content="LOW" />
+                                    <ComboBoxItem Content="MEDIUM" />
+                                    <ComboBoxItem Content="HIGH" />
+                                </ComboBox>
+                            </StackPanel>
+                        </Grid>
+
+                        <DockPanel Margin="0,12,0,0">
+                            <Button x:Name="ClearMemoryBtn"
+                                    DockPanel.Dock="Right"
+                                    Content="Clear Memory"
+                                    Click="OnClearMemoryClick"
+                                    Padding="10,5"
+                                    Background="#27272A"
+                                    Foreground="#E4E4E7"
+                                    BorderBrush="#3F3F46"
+                                    BorderThickness="1"
+                                    Cursor="Hand" />
+                            <TextBlock x:Name="MemorySummaryText"
+                                       VerticalAlignment="Center"
+                                       FontSize="11"
+                                       Foreground="#A1A1AA"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,12,0" />
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- Safety & Vision -->
+                <TextBlock Text="SPEED, VISION &amp; SAFETY" FontSize="11" Foreground="#A1A1AA" FontWeight="SemiBold" Margin="0,0,0,8" />
+                <Border Background="#18181B" BorderBrush="#27272A" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,0,16">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Screen Capture FPS (0.5 - 2.0)" Margin="0,0,0,6" />
+                                <TextBox x:Name="FpsBox" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Max Capture Width (px)" Margin="0,0,0,6" />
+                                <TextBox x:Name="WidthBox" />
+                            </StackPanel>
+                        </Grid>
+
+                        <CheckBox x:Name="EdgeRulerCheck" Content="Stream subtle 0..1000 edge ruler for instant 0ms direct clicks (recommended)" />
+                        <CheckBox x:Name="VoiceDefaultCheck" Content="Start with microphone live when connecting" />
+                        <CheckBox x:Name="SpeakerAntiEchoCheck" Content="Auto-mute mic while Caesar is speaking (recommended on speakers)" />
+                        <CheckBox x:Name="MouseOverrideCheck" Content="Instant pause when physical mouse moves (human takeover)" />
+                        <CheckBox x:Name="ConfirmShellCheck" Content="Ask confirmation before running PowerShell commands" />
+                        <CheckBox x:Name="ConfirmRiskyCheck" Content="Ask confirmation before risky UI actions (delete, send, pay)" />
+                        <CheckBox x:Name="ConfirmBlenderCheck" Content="Ask confirmation before executing Blender Python modeling code" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Blender Live Bridge -->
+                <TextBlock Text="BLENDER LIVE BRIDGE (OPTIONAL 3D MODELING ACCELERATOR)" FontSize="11" Foreground="#A1A1AA" FontWeight="SemiBold" Margin="0,0,0,8" />
+                <Border Background="#18181B" BorderBrush="#27272A" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,0,16">
+                    <StackPanel>
+                        <TextBlock Text="Enables live bpy mesh, modifier, shader, and camera building directly inside your open Blender viewport alongside normal mouse/hotkey control."
+                                   TextWrapping="Wrap"
+                                   Foreground="#A1A1AA"
+                                   FontSize="12"
+                                   Margin="0,0,0,12" />
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="InstallBlenderBtn"
+                                    Content="Install Add-on to Blender"
+                                    Click="OnInstallBlenderClick"
+                                    Padding="12,7"
+                                    Margin="0,0,10,0"
+                                    Background="#27272A"
+                                    Foreground="#F4F4F5"
+                                    BorderBrush="#3F3F46"
+                                    BorderThickness="1"
+                                    Cursor="Hand" />
+                            <Button x:Name="TestBlenderBtn"
+                                    Content="Ping Bridge (127.0.0.1:9876)"
+                                    Click="OnTestBlenderClick"
+                                    Padding="12,7"
+                                    Background="#27272A"
+                                    Foreground="#F4F4F5"
+                                    BorderBrush="#3F3F46"
+                                    BorderThickness="1"
+                                    Cursor="Hand" />
+                        </StackPanel>
+                        <TextBlock x:Name="BlenderStatusText" FontSize="11" Foreground="#D97706" TextWrapping="Wrap" Margin="0,10,0,0" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button Content="Cancel"
+                    Click="OnCancelClick"
+                    Padding="16,8"
+                    Margin="0,0,12,0"
+                    Background="#18181B"
+                    Foreground="#E4E4E7"
+                    BorderBrush="#3F3F46"
+                    BorderThickness="1"
+                    Cursor="Hand" />
+            <Button Content="Save Settings"
+                    Click="OnSaveClick"
+                    Padding="16,8"
+                    Background="#D97706"
+                    Foreground="#111113"
+                    BorderThickness="0"
+                    FontWeight="SemiBold"
+                    Cursor="Hand" />
+        </StackPanel>
+    </Grid>
+</Window>
