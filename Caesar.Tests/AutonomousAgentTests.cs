@@ -274,6 +274,12 @@ public sealed class AutonomousAgentTests
                 assert img.ndim == 3 and img.shape[2] == 3 and img.dtype == np.uint8
                 edges, luma, sat = rt.grid_features(img, rows=2, cols=3)
                 assert edges.shape == (2, 3) and luma.shape == (2, 3) and sat.shape == (2, 3)
+                pe, pl, ps, prgb = rt.perspective_grid(img, rows=2, cols=3, top_inset=0.22)
+                assert pe.shape == (2, 3) and prgb.shape == (2, 3, 3)
+                cd = rt.color_dist(prgb, [120, 110, 100])
+                assert cd.shape == (2, 3)
+                if frames == 10:
+                    rt.record_action("UNIT_ACT")
                 diff = rt.frame_diff(prev, img) if prev is not None else 0.0
                 prev = img
                 frames += 1
@@ -288,6 +294,10 @@ public sealed class AutonomousAgentTests
         Assert.Equal("unit_test_ok", res.StopReason);
         Assert.True(res.AvgFps >= 15.0, $"Expected >=15 FPS, got {res.AvgFps:0.0} FPS");
         Assert.Contains(res.TelemetryTail, line => line.Contains("CAPTURED=25"));
+        Assert.NotNull(res.FlightRecorderJpeg);
+        Assert.True(res.FlightRecorderJpeg!.Length > 1000, $"Expected valid JPEG flight recorder, got {res.FlightRecorderJpeg.Length} bytes");
+        Assert.Equal(0xFF, res.FlightRecorderJpeg[0]);
+        Assert.Equal(0xD8, res.FlightRecorderJpeg[1]);
     }
 
     [Fact]

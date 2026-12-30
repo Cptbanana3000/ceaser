@@ -99,7 +99,8 @@ public sealed class AutonomousPlannerClient : IDisposable
         LearnedGridCalibration? activeGrid,
         byte[] fullDesktopJpeg,
         byte[]? croppedGridJpeg,
-        string thinkingLevel = "LOW")
+        string thinkingLevel = "LOW",
+        string? secondaryImageCaption = null)
     {
         var model = string.IsNullOrWhiteSpace(plannerModel) ? "gemini-4-hydrogen" : plannerModel.Trim();
         var normThinking = thinkingLevel.Trim().ToUpperInvariant() switch
@@ -143,9 +144,16 @@ public sealed class AutonomousPlannerClient : IDisposable
         }
 
         userText.AppendLine();
-        userText.AppendLine(croppedGridJpeg is not null
-            ? "IMAGES ATTACHED: Image 1 = full desktop (0..1000 orange coordinate grid; green box = calibrated grid). Image 2 = native-resolution close-up of the calibrated grid with green cell borders & cell labels. Verify green grid alignment! If green lines are misaligned with actual squares/cells, include an updated 'calibrate_grid' in your JSON."
-            : "IMAGE ATTACHED: Full desktop with 0..1000 orange coordinate grid (0,0 top-left; 1000,1000 bottom-right). If the task involves a grid/board (chess, checkers, Minesweeper, spreadsheet, etc.), include 'calibrate_grid' with exact outer bounds of the playable grid so Caesar can overlay cell labels and click sub-pixel centers accurately!");
+        if (croppedGridJpeg is not null && !string.IsNullOrWhiteSpace(secondaryImageCaption))
+        {
+            userText.AppendLine(secondaryImageCaption);
+        }
+        else
+        {
+            userText.AppendLine(croppedGridJpeg is not null
+                ? "IMAGES ATTACHED: Image 1 = full desktop (0..1000 orange coordinate grid; green box = calibrated grid). Image 2 = native-resolution close-up of the calibrated grid with green cell borders & cell labels. Verify green grid alignment! If green lines are misaligned with actual squares/cells, include an updated 'calibrate_grid' in your JSON."
+                : "IMAGE ATTACHED: Full desktop with 0..1000 orange coordinate grid (0,0 top-left; 1000,1000 bottom-right). If the task involves a grid/board (chess, checkers, Minesweeper, spreadsheet, etc.), include 'calibrate_grid' with exact outer bounds of the playable grid so Caesar can overlay cell labels and click sub-pixel centers accurately!");
+        }
 
         var parts = new JsonArray
         {
@@ -218,14 +226,15 @@ public sealed class AutonomousPlannerClient : IDisposable
         byte[] fullDesktopJpeg,
         byte[]? croppedGridJpeg,
         string thinkingLevel = "LOW",
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? secondaryImageCaption = null)
     {
         var model = string.IsNullOrWhiteSpace(plannerModel) ? "gemini-4-hydrogen" : plannerModel.Trim();
         var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey.Trim())}";
 
         var payload = BuildPlanRequestPayload(
             model, goal, activeWindowInfo, memoryContext, recentHistory, userGuidance,
-            activeGrid, fullDesktopJpeg, croppedGridJpeg, thinkingLevel);
+            activeGrid, fullDesktopJpeg, croppedGridJpeg, thinkingLevel, secondaryImageCaption);
 
         using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
         using var resp = await _http.PostAsync(url, content, ct);
@@ -564,29 +573,26 @@ CRITICAL INTELLIGENCE & SELF-VERIFICATION RULES:
      (a) If a menu, start button, Play Again button, or tutorial prompt (e.g. `"Press Arrow Key Down"`, `"Press Arrow Key Up"`, `"Swipe..."`) is currently visible, ALWAYS include the exact setup action FIRST in `actions` (e.g. `press_hotkey(["down"])` or `click(...)` + `wait(250)`) BEFORE `run_realtime_reflex`! Caesar executes all actions preceding `run_realtime_reflex` in order before launching the reflex loop!
      (b) Emit `run_realtime_reflex` with a concise, fast Python 3 + NumPy script using `import caesar_rt as rt` (do NOT import `ctypes`, `subprocess`, `socket`, `urllib`, or write files — use ONLY `caesar_rt`, `numpy`, `math`, `time`, `collections`).
      (c) Available `caesar_rt` API (all screen coordinates are normalized `0..1000`):
-         - `img = rt.grab_roi(left, top, right, bottom, max_width=220)` -> `np.ndarray` `(H, W, 3)` RGB uint8 in ~4ms!
-         - `edges, luma, sat = rt.grid_features(img, rows=2, cols=3)` -> splits `img` into `(rows x cols)` zones in <0.4ms! Row 0 = **UPPER** band, Row 1 = **LOWER** band; Cols 0..2 = **LEFT / CENTER / RIGHT** lanes!
-         - `rt.tap("up"|"down"|"left"|"right"|"space"|"w"|"a"|"s"|"d", hold_ms=42)` -> hardware-scancode key tap (works in WebGL/Unity/DirectInput!).
-         - `rt.key_down(k)` / `rt.key_up(k)` -> continuous hold.
-         - `rt.swipe(x1, y1, x2, y2, duration_ms=70)` -> fast mouse swipe (useful if an HTML5 mobile-port game responds better to swipes).
-         - `rt.click(x, y)` / `rt.focus_point(x, y)` -> fast normalized click.
-         - `rt.frame_diff(prev_img, img)` -> float (0..255) mean abs pixel diff.
-         - `while not rt.should_stop():` -> clean loop guard (stops automatically on timeout, user pause, or Ctrl+Shift+Esc).
-         - `rt.sleep_fps(t0, 45)` -> paces loop at ~45 FPS and logs live `[RT_STAT]` telemetry.
-         - `rt.log("...")` -> sends diagnostic messages back to you!
-     (d) **CRITICAL HEIGHT-AWARE OBSTACLE DISCRIMINATION (NEVER ONLY JUMP!):**
-         - NEVER collapse an obstacle lane into a single number when obstacles can be jumped OR rolled/ducked under!
-         - Use `edges, luma, sat = rt.grid_features(ahead_img, rows=2, cols=3)` (upper vs lower band per lane):
-           * **BOTH upper AND lower busy** (tall wall/train) -> switch to clearest adjacent lane (`left`/`right`)!
-           * **UPPER band significantly busier than LOWER band** (overhead barrier / high beam / flying hazard -> open gap underneath!) -> **ROLL / DUCK (`rt.tap('down', 45)`)**!
-           * **LOWER band significantly busier than UPPER band** (low barrier / ground hurdle -> open space above!) -> **JUMP (`rt.tap('up', 45)`)**!
-         - Also prefer **visual player-lane estimation** (e.g. comparing bottom runner strip across left/center/right) or fallback recovery rather than pure open-loop `lane += 1` which desyncs if a lane switch is blocked!
+         - `img = rt.grab_roi(left, top, right, bottom, max_width=220)` -> `np.ndarray` `(H, W, 3)` RGB uint8 in ~4ms! (Also feeds the automatic Flight Recorder 2×2 replay!)
+         - `edges, luma, sat, mean_rgb = rt.perspective_grid(img, rows=2, cols=3, top_inset=0.22)` -> **TRAPEZOIDAL 3D perspective grid** (<0.5ms)! Narrows top rows toward the horizon so 3D lanes NEVER sample buildings/walls outside the track! `mean_rgb` has shape `(rows, cols, 3)`.
+         - `dist = rt.color_dist(mean_rgb, ref_rgb)` -> Euclidean RGB color distance `(rows, cols)` from clear track/road/sky color!
+         - `edges, luma, sat = rt.grid_features(img, rows=2, cols=3)` -> rectangular `(rows x cols)` grid for 2D flat games (Dino, Flappy Bird, etc.).
+         - `rt.tap("up"|"down"|"left"|"right"|"space"|"w"|"a"|"s"|"d", hold_ms=42)` -> hardware-scancode key tap.
+         - `rt.key_down(k)` / `rt.key_up(k)` / `rt.swipe(x1, y1, x2, y2, duration_ms=70)` / `rt.click(x, y)` / `rt.focus_point(x, y)`.
+         - `rt.record_action("LEFT(d=58,12,64)")` -> stamps your exact decision & measured numbers onto the Flight Recorder replay!
+         - `rt.frame_diff(prev_img, img)` / `rt.should_stop()` / `rt.sleep_fps(t0, 45)` / `rt.log("...")`.
+     (d) **CRITICAL COMPUTER-VISION TRAPS TO AVOID (LEARNED FROM REAL CRASHES!):**
+         - **TRAP 1 — NEVER rely on raw edge energy (`edges`) alone on textured tracks/roads!** Railroad ties, gravel, and grass have HIGHER edge energy than smooth solid-painted trains/walls — raw `argmin(edges)` will literally steer STRAIGHT INTO SMOOTH TRAINS! Instead, detect obstacles using **`rt.perspective_grid(..., top_inset=0.22)` + color/saturation contrast (`sat` and `rt.color_dist(mean_rgb, track_ref_rgb)`)**: clear gray/brown/tan tracks have LOW saturation and match the clear track RGB, while trains/barriers/walls have HIGH color distance or HIGH saturation (red/blue/yellow/white stripes) or strong upper-horizon occlusion!
+         - **TRAP 2 — NEVER estimate player lane with `argmax(edges + sat)`!** A colorful train in the left/right lane has huge saturation/edges and hijacks `argmax`, tricking the script into thinking the player moved and steering straight into a train! Instead, start from known center (`lane = 1`), update `lane` cleanly on `left`/`right` taps (clamped `0..2`), and only act when the **current lane** clearly shows an obstacle — using a calm cooldown (`0.32–0.45s`) so the runner NEVER panics 15 times in 2 seconds!
+         - **TRAP 3 — HEIGHT-AWARE OBSTACLE DISCRIMINATION:** Split the ahead zone into **Upper Band (`row 0`)** vs **Lower Band (`row 1`)** per lane:
+           * **BOTH upper AND lower blocked** (tall train/wall) -> switch to clearest adjacent lane (`left`/`right`)!
+           * **UPPER blocked, LOWER clear/open** (overhead barrier / flying hazard) -> **ROLL / DUCK (`down`)**!
+           * **LOWER blocked, UPPER clear/open** (low hurdle / barrier) -> **JUMP (`up`)**!
      (e) **EARLY-EXIT ON STATIC OR SCORE-STALLED SCREENS:**
-         - Animated tutorial prompts (like `"Press Arrow Key Down"`) keep the scene bobbing even though the score stops increasing!
-         - Check BOTH full-ROI `frame_diff` AND a small **score/progress ROI** (e.g. top-right score box every ~0.5s): if the score ROI does not change for ~3.0 seconds, emit `rt.log("STOP_REASON: progress_stalled")` and `break` immediately so Coach wakes up in 3s instead of wasting 20s!
-     (f) **COACH-IN-THE-LOOP ITERATION:**
-         - Use `duration_sec: 12..16` while tuning, then `20..30` once stable.
-         - When `run_realtime_reflex` returns, inspect the fresh screenshot + telemetry. If you died, got stuck on an overhead barrier, or hit a tutorial prompt, NEVER blindly re-run the identical script — **dismiss the prompt AND upgrade the script code** (e.g. fix upper-vs-lower thresholds, add `down`/roll, tighten ROI) before launching the next version!
+         - Animated tutorial prompts or crash modals keep pixels bobbing even though the score stops increasing.
+         - Check a small **score/progress ROI** every ~0.5s: if unchanged for ~3.0s, emit `rt.log("STOP_REASON: progress_stalled")` and `break` immediately!
+     (f) **COACH-IN-THE-LOOP WITH FLIGHT RECORDER REPLAY:**
+         - After every reflex run, Caesar attaches **Image 2 = a 2×2 Flight Recorder Replay** of the last 6 seconds (showing timestamps + actions right before any crash!). ALWAYS study Image 2 carefully to see the exact obstacle/ROI/color mismatch, log `rt.record_action(...)` with measured numbers, and upgrade your reflex code based on what you actually see!
 3. SYSTEM 2 — PROACTIVE PYTHON VERIFICATION (`run_python`) & MANDATORY BLUNDER AUDIT (`threat_check`):
    - BEFORE committing any action in a tactical game, puzzle, or critical workflow, explicitly audit:
      (a) Opponent's immediate forcing threat (check, mate-in-1/2, Queen+Rook battery, pinned defender, fork, hanging piece).

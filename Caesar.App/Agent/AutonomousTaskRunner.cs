@@ -193,6 +193,8 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         string lastComplexity = "normal";
         string finalOutcome = "Stopped by user";
         PlannerObservationFrames? reusableObs = null;
+        byte[]? pendingReplayJpeg = null;
+        string? pendingReplayCaption = null;
 
         const int maxSteps = 250;
 
@@ -267,6 +269,11 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     watchRoi: watchRoi);
                 reusableObs = null;
 
+                var secondaryJpeg = pendingReplayJpeg ?? obs.CroppedGridJpeg;
+                var secondaryCaption = pendingReplayJpeg is not null ? pendingReplayCaption : null;
+                pendingReplayJpeg = null;
+                pendingReplayCaption = null;
+
                 var planSw = Stopwatch.StartNew();
                 var plan = await _planner.PlanNextStepAsync(
                     settings.EffectiveApiKey,
@@ -278,9 +285,10 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     activeGuidance,
                     primaryGrid,
                     obs.FullDesktopJpeg,
-                    obs.CroppedGridJpeg,
+                    secondaryJpeg,
                     thinkingLevel,
-                    ct);
+                    ct,
+                    secondaryCaption);
                 planSw.Stop();
 
                 if (!plan.ParseOk)
@@ -505,6 +513,16 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                             $"[REFLEX ERR · {rName}] reason={reflexRes.StopReason} err={Truncate(reflexRes.Error ?? "failed", 160)}");
                         history.Add(
                             $"Step {stepNum} {preExecNote}REFLEX_ERR '{rName}' ({reflexRes.ElapsedMs}ms, reason={reflexRes.StopReason}): {Truncate(reflexRes.Error ?? "failed", 220)} | telemetry: {Truncate(tailStr, 180)}");
+                    }
+
+                    // Attach the black-box Flight Recorder 2x2 replay image to Coach's very next turn!
+                    if (reflexRes.FlightRecorderJpeg is { Length: > 100 })
+                    {
+                        pendingReplayJpeg = reflexRes.FlightRecorderJpeg;
+                        pendingReplayCaption =
+                            $"IMAGES ATTACHED: Image 1 = current full desktop (0..1000 orange grid). " +
+                            $"Image 2 = FLIGHT RECORDER 2x2 REPLAY of the last ~6s of '{rName}' ({reflexRes.AvgFps:0} FPS, {reflexRes.ActionCount} acts, stop={reflexRes.StopReason}) with timestamps & actions. " +
+                            $"Study Image 2 carefully to see WHY the run stalled/crashed (ROI placement, obstacle color vs track, timing, lane logic) and fix the root cause in your next reflex version!";
                     }
 
                     // Immediately capture a fresh screenshot on the next iteration so Coach can inspect outcome & tune!

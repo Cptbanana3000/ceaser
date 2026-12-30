@@ -13,7 +13,8 @@ public sealed record ReflexRunResult(
     int ActionCount,
     string StopReason,
     IReadOnlyList<string> TelemetryTail,
-    string? Error);
+    string? Error,
+    byte[]? FlightRecorderJpeg = null);
 
 /// <summary>
 /// Caesar's System-0 Real-Time Local Reflex Engine (30-60 FPS, ~15-25ms loop latency, ZERO cloud calls per frame).
@@ -68,6 +69,7 @@ public sealed class LocalReflexEngine
         int clampedDuration = Math.Clamp(durationSec, 2, 60);
         var runId = Guid.NewGuid().ToString("N")[..10];
         var stopFile = Path.Combine(_reflexDir, $"stop_{runId}.flag");
+        var replayFile = Path.Combine(_reflexDir, $"replay_{runId}.jpg");
         var scriptPath = Path.Combine(_reflexDir, $"reflex_{runId}.py");
 
         // Trusted bootstrap: keeps Python -I -B isolation while allowing ONLY `caesar_rt` from _reflexDir.
@@ -75,7 +77,7 @@ public sealed class LocalReflexEngine
         wrapped.AppendLine("import sys");
         wrapped.AppendLine($"sys.path.insert(0, r'''{_reflexDir}''')");
         wrapped.AppendLine("import caesar_rt as _crt");
-        wrapped.AppendLine($"_crt._configure(duration_sec={clampedDuration}, stop_file=r'''{stopFile}''')");
+        wrapped.AppendLine($"_crt._configure(duration_sec={clampedDuration}, stop_file=r'''{stopFile}''', replay_file=r'''{replayFile}''')");
         wrapped.AppendLine();
         wrapped.AppendLine(code);
 
@@ -204,8 +206,16 @@ public sealed class LocalReflexEngine
             List<string> tail;
             lock (telemetryLock) { tail = telemetry.TakeLast(16).ToList(); }
 
-            CaesarLogger.Info($"ReflexEngine '{name}': ok={ok} ms={sw.ElapsedMilliseconds} fps={lastFps:0.0} actions={totalActions} reason={stopReason}");
-            return new ReflexRunResult(ok, sw.ElapsedMilliseconds, lastFps, totalActions, stopReason, tail, ok ? null : stderr);
+            byte[]? replayJpeg = null;
+            try
+            {
+                if (File.Exists(replayFile))
+                    replayJpeg = await File.ReadAllBytesAsync(replayFile, CancellationToken.None);
+            }
+            catch { }
+
+            CaesarLogger.Info($"ReflexEngine '{name}': ok={ok} ms={sw.ElapsedMilliseconds} fps={lastFps:0.0} actions={totalActions} reason={stopReason} replayBytes={replayJpeg?.Length ?? 0}");
+            return new ReflexRunResult(ok, sw.ElapsedMilliseconds, lastFps, totalActions, stopReason, tail, ok ? null : stderr, replayJpeg);
         }
         catch (Exception ex)
         {
@@ -216,6 +226,7 @@ public sealed class LocalReflexEngine
         {
             try { if (File.Exists(scriptPath)) File.Delete(scriptPath); } catch { }
             try { if (File.Exists(stopFile)) File.Delete(stopFile); } catch { }
+            try { if (File.Exists(replayFile)) File.Delete(replayFile); } catch { }
         }
     }
 
@@ -243,6 +254,7 @@ public sealed class LocalReflexEngine
     /// </summary>
     public const string CaesarRtPythonBridge = """"
 import atexit
+import collections
 import ctypes
 from ctypes import wintypes
 import os
@@ -397,18 +409,24 @@ _EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5
 _start_time = time.perf_counter()
 _deadline = _start_time + 15.0
 _stop_file = None
+_replay_file = None
 _held_vks = set()
 _action_count = 0
 _frame_count = 0
 _last_stat_time = _start_time
 _gdi_cache = {}
+_ring = collections.deque(maxlen=120)
+_last_ring_t = 0.0
+_last_action_label = "init"
+_primary_roi_area = 0
 
 
-def _configure(duration_sec=18, stop_file=None):
-    global _start_time, _deadline, _stop_file, _last_stat_time
+def _configure(duration_sec=18, stop_file=None, replay_file=None):
+    global _start_time, _deadline, _stop_file, _replay_file, _last_stat_time
     _start_time = time.perf_counter()
     _deadline = _start_time + max(1.0, float(duration_sec))
     _stop_file = stop_file
+    _replay_file = replay_file
     _last_stat_time = _start_time
 
 
@@ -495,7 +513,7 @@ def key_up(key):
 
 def tap(key, hold_ms=42):
     """Press and release a key with hardware scan code (works in WebGL/Unity/DirectInput games)."""
-    global _action_count
+    global _action_count, _last_action_label
     vk = _resolve_vk(key)
     _held_vks.add(vk)
     _send_vk(vk, False)
@@ -503,10 +521,11 @@ def tap(key, hold_ms=42):
     _send_vk(vk, True)
     _held_vks.discard(vk)
     _action_count += 1
+    _last_action_label = f"tap({key})"
 
 
 def click(nx, ny, button="left"):
-    global _action_count
+    global _action_count, _last_action_label
     px, py = _norm_to_px(nx, ny)
     user32.SetCursorPos(px, py)
     _send_mouse(MOUSEEVENTF_MOVE, px, py)
@@ -517,6 +536,7 @@ def click(nx, ny, button="left"):
     time.sleep(0.018)
     _send_mouse(up, px, py)
     _action_count += 1
+    _last_action_label = f"click({int(nx)},{int(ny)})"
 
 
 def focus_point(nx, ny):
@@ -526,7 +546,7 @@ def focus_point(nx, ny):
 
 def swipe(x1, y1, x2, y2, duration_ms=70, steps=6):
     """Fast normalized mouse swipe (ideal for HTML5/mobile-port games like Subway Surfers)."""
-    global _action_count
+    global _action_count, _last_action_label
     sx, sy = _norm_to_px(x1, y1)
     ex, ey = _norm_to_px(x2, y2)
     user32.SetCursorPos(sx, sy)
@@ -542,6 +562,14 @@ def swipe(x1, y1, x2, y2, duration_ms=70, steps=6):
         time.sleep(dt)
     _send_mouse(MOUSEEVENTF_LEFTUP, ex, ey)
     _action_count += 1
+    _last_action_label = f"swipe({int(x1)},{int(y1)}->{int(x2)},{int(y2)})"
+
+
+def record_action(label):
+    """Stamp a diagnostic label onto the Flight Recorder replay timeline and print telemetry."""
+    global _last_action_label
+    _last_action_label = str(label)[:44]
+    log(f"ACT@{time.perf_counter() - _start_time:.2f}s: {_last_action_label}")
 
 
 def grab_roi(left, top, right, bottom, max_width=240):
@@ -586,7 +614,20 @@ def grab_roi(left, top, right, bottom, max_width=240):
 
     arr = np.frombuffer(buf, dtype=np.uint8).reshape((dh, dw, 4))
     # BGRA -> RGB copy (detached from reusable buffer so caller can compare previous vs current frames!)
-    return arr[:, :, 2::-1].copy()
+    rgb = arr[:, :, 2::-1].copy()
+
+    # Black-box Flight Recorder ring buffer: record primary gameplay ROI at ~10 Hz in RAM (zero disk I/O during run!)
+    global _last_ring_t, _primary_roi_area
+    area = dw * dh
+    if area >= _primary_roi_area * 0.75 and dw >= 130:
+        if area > _primary_roi_area:
+            _primary_roi_area = area
+        now = time.perf_counter()
+        if now - _last_ring_t >= 0.10:
+            _last_ring_t = now
+            _ring.append((now - _start_time, rgb, _last_action_label))
+
+    return rgb
 
 
 def frame_diff(img_a, img_b):
@@ -629,6 +670,57 @@ def grid_features(img, rows=2, cols=3):
             luma[ri, ci] = float(patch.mean())
             sat[ri, ci] = float(sat_map[y0:y1, x0:x1].mean())
     return edges, luma, sat
+
+
+def perspective_grid(img, rows=2, cols=3, top_inset=0.22):
+    """
+    Trapezoidal perspective-aware grid feature extractor (<0.5ms).
+    Narrows top rows by `top_inset` on each side so 3D converging lanes/roads NEVER sample
+    outside buildings/walls. Returns (edges, luma, sat, mean_rgb) where mean_rgb is (rows, cols, 3).
+    """
+    h, w, _ = img.shape
+    r = max(1, int(rows))
+    c = max(1, int(cols))
+    inset = max(0.0, min(0.42, float(top_inset)))
+
+    gray = img.mean(axis=2)
+    sat_map = img.max(axis=2).astype(np.float32) - img.min(axis=2).astype(np.float32)
+
+    edges = np.zeros((r, c), dtype=np.float32)
+    luma = np.zeros((r, c), dtype=np.float32)
+    sat = np.zeros((r, c), dtype=np.float32)
+    mean_rgb = np.zeros((r, c, 3), dtype=np.float32)
+
+    rh = max(2, h // r)
+    for ri in range(r):
+        y0 = ri * rh
+        y1 = h if ri == r - 1 else (ri + 1) * rh
+        # Row center fraction: 0.0 at top (most inset), 1.0 at bottom (full width)
+        frac = (ri + 0.5) / r
+        cur_inset = inset * (1.0 - frac)
+        left_x = int(round(w * cur_inset))
+        right_x = max(left_x + c * 2, int(round(w * (1.0 - cur_inset))))
+        span = right_x - left_x
+        cw = max(2, span // c)
+        for ci in range(c):
+            x0 = left_x + ci * cw
+            x1 = right_x if ci == c - 1 else x0 + cw
+            patch_rgb = img[y0:y1, x0:x1]
+            patch = gray[y0:y1, x0:x1]
+            dx = np.abs(np.diff(patch, axis=1)).mean() if patch.shape[1] > 1 else 0.0
+            dy = np.abs(np.diff(patch, axis=0)).mean() if patch.shape[0] > 1 else 0.0
+            edges[ri, ci] = float(dx + dy)
+            luma[ri, ci] = float(patch.mean())
+            sat[ri, ci] = float(sat_map[y0:y1, x0:x1].mean())
+            mean_rgb[ri, ci] = patch_rgb.mean(axis=(0, 1))
+    return edges, luma, sat, mean_rgb
+
+
+def color_dist(mean_rgb, ref_rgb):
+    """Euclidean RGB distance per grid cell from a reference track/background color [R, G, B]."""
+    ref = np.asarray(ref_rgb, dtype=np.float32).reshape((1, 1, 3))
+    diff = mean_rgb.astype(np.float32) - ref
+    return np.sqrt(np.sum(diff * diff, axis=2))
 
 
 def log(msg):
@@ -689,9 +781,44 @@ def _cleanup_gdi():
     _gdi_cache.clear()
 
 
+def _save_flight_recorder():
+    if not _replay_file or len(_ring) < 2:
+        return
+    try:
+        from PIL import Image, ImageDraw
+        frames = list(_ring)
+        # Pick 4 keyframes spanning the last ~6.5 seconds (captures pre-crash even after a 3.5s stall timer!)
+        t_end = frames[-1][0]
+        window = [f for f in frames if f[0] >= max(0.0, t_end - 6.5)]
+        if len(window) < 4:
+            window = frames
+        n = len(window)
+        idxs = [0, n // 3, (2 * n) // 3, n - 1]
+        picked = [window[min(n - 1, i)] for i in idxs]
+
+        pw, ph = 240, 165
+        header = 22
+        canvas = Image.new("RGB", (pw * 2 + 6, (ph + header) * 2 + 6), (20, 20, 24))
+        draw = ImageDraw.Draw(canvas)
+
+        for idx, (ts, arr, act) in enumerate(picked):
+            gx = (idx % 2) * (pw + 6)
+            gy = (idx // 2) * (ph + header + 6)
+            pil = Image.fromarray(arr).resize((pw, ph), Image.BILINEAR)
+            canvas.paste(pil, (gx, gy + header))
+            label = f"t={ts:.1f}s | {act}"[:34]
+            draw.rectangle([gx, gy, gx + pw, gy + header], fill=(32, 32, 38))
+            draw.text((gx + 5, gy + 4), label, fill=(245, 200, 90))
+
+        canvas.save(_replay_file, format="JPEG", quality=80)
+    except Exception:
+        pass
+
+
 def _on_exit():
     release_all_keys()
     _cleanup_gdi()
+    _save_flight_recorder()
     elapsed = max(0.001, time.perf_counter() - _start_time)
     if _frame_count > 0:
         print(f"[RT_STAT] fps={_frame_count / elapsed:.1f} actions={_action_count} frames={_frame_count}", flush=True)
