@@ -148,8 +148,8 @@ def stop_bridge():
         _server_socket = None
 
 
-class Caesar_OT_toggle_bridge(bpy.types.Operator):
-    bl_idname = "Caesar.toggle_bridge"
+class CAESAR_OT_toggle_bridge(bpy.types.Operator):
+    bl_idname = "caesar.toggle_bridge"
     bl_label = "Toggle Caesar Bridge"
 
     def execute(self, context):
@@ -162,9 +162,9 @@ class Caesar_OT_toggle_bridge(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class Caesar_PT_panel(bpy.types.Panel):
+class CAESAR_PT_panel(bpy.types.Panel):
     bl_label = "Caesar Live Bridge"
-    bl_idname = "Caesar_PT_panel"
+    bl_idname = "CAESAR_PT_panel"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Caesar"
@@ -174,21 +174,21 @@ class Caesar_PT_panel(bpy.types.Panel):
         status = f"Listening on {HOST}:{PORT}" if _running else "Stopped"
         layout.label(text=f"Status: {status}")
         layout.operator(
-            "Caesar.toggle_bridge",
+            "caesar.toggle_bridge",
             text="Stop Bridge" if _running else "Start Bridge",
         )
 
 
 def register():
-    bpy.utils.register_class(Caesar_OT_toggle_bridge)
-    bpy.utils.register_class(Caesar_PT_panel)
+    bpy.utils.register_class(CAESAR_OT_toggle_bridge)
+    bpy.utils.register_class(CAESAR_PT_panel)
     start_bridge()
 
 
 def unregister():
     stop_bridge()
-    bpy.utils.unregister_class(Caesar_PT_panel)
-    bpy.utils.unregister_class(Caesar_OT_toggle_bridge)
+    bpy.utils.unregister_class(CAESAR_PT_panel)
+    bpy.utils.unregister_class(CAESAR_OT_toggle_bridge)
 
 
 if __name__ == "__main__":
