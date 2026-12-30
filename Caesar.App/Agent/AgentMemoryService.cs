@@ -80,10 +80,12 @@ public sealed class AgentMemoryService
             if (lower.Contains("google docs")) return "google-docs";
             if (lower.Contains("google sheets")) return "google-sheets";
             if (lower.Contains("gmail")) return "gmail";
+            if (lower.Contains("poki")) return "poki.com";
 
-            // Strip trailing browser suffix ("Page Title - Brave")
+            // Strip trailing browser suffix ("Page Title - Brave") and marketing tails ("Play Online...")
             var dashIdx = title.LastIndexOf(" - ", StringComparison.Ordinal);
             var clean = dashIdx > 2 ? title[..dashIdx].Trim() : title;
+            clean = Regex.Replace(clean, @"\b(play online.*|free online.*)$", string.Empty, RegexOptions.IgnoreCase).Trim(' ', '-', '—', '|', '!');
             if (!string.IsNullOrWhiteSpace(clean))
             {
                 var slug = Regex.Replace(clean.ToLowerInvariant(), @"[^a-z0-9]+", "-").Trim('-');
@@ -228,6 +230,37 @@ public sealed class AgentMemoryService
         }
     }
 
+    public void SaveReflexScript(string appKey, string name, string code, string notes = "", double bestFps = 0)
+    {
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(code) || IsIgnoredInternalAppKey(appKey) || IsShellFallbackAppKey(appKey))
+            return;
+        var cleanName = name.Trim();
+        var trimmedCode = code.Length > 6000 ? code[..6000] : code;
+        lock (_lock)
+        {
+            var profile = GetOrCreateProfile(appKey);
+            profile.ReflexScripts[cleanName] = new SavedReflexScript
+            {
+                Name = cleanName,
+                Code = trimmedCode,
+                Notes = notes.Length > 260 ? notes[..260] : notes,
+                BestFps = Math.Round(bestFps, 1),
+                UpdatedAtUtc = DateTime.UtcNow
+            };
+            // Keep at most 3 latest reflex scripts per app
+            if (profile.ReflexScripts.Count > 3)
+            {
+                var keep = profile.ReflexScripts
+                    .OrderByDescending(kv => kv.Value.UpdatedAtUtc)
+                    .Take(3)
+                    .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+                profile.ReflexScripts = keep;
+            }
+            profile.LastUpdatedUtc = DateTime.UtcNow;
+            SaveInternal();
+        }
+    }
+
     public string FormatRecallContext(string appKey)
     {
         lock (_lock)
@@ -236,7 +269,7 @@ public sealed class AgentMemoryService
             if (!_store.Profiles.TryGetValue(key, out var profile))
                 return string.Empty;
 
-            if (profile.Lessons.Count == 0 && profile.Grids.Count == 0)
+            if (profile.Lessons.Count == 0 && profile.Grids.Count == 0 && profile.ReflexScripts.Count == 0)
                 return string.Empty;
 
             var sb = new StringBuilder();
@@ -254,6 +287,15 @@ public sealed class AgentMemoryService
             foreach (var grid in profile.Grids.Values.Take(3))
             {
                 sb.AppendLine($"- [calibrated_grid '{grid.Name}'] {grid.Cols}x{grid.Rows} bounds=({grid.Left:0.0},{grid.Top:0.0},{grid.Right:0.0},{grid.Bottom:0.0}) flipped={grid.Flipped}");
+            }
+
+            foreach (var script in profile.ReflexScripts.Values.OrderByDescending(s => s.UpdatedAtUtc).Take(1))
+            {
+                sb.AppendLine($"- [saved_reflex '{script.Name}' ({script.BestFps:0} FPS)] {script.Notes}");
+                var snippet = script.Code.Length > 1800 ? script.Code[..1800] + "\n# ...[truncated]" : script.Code;
+                sb.AppendLine("```python");
+                sb.AppendLine(snippet);
+                sb.AppendLine("```");
             }
 
             return sb.ToString().TrimEnd();
@@ -292,6 +334,16 @@ public sealed class AgentMemoryService
     {
         var k = (appKey ?? string.Empty).Trim().ToLowerInvariant();
         return k is "caesar" or "caesar.app" or "freefall" or "freefall.app";
+    }
+
+    /// <summary>
+    /// Shell / desktop fallback keys that should NOT overwrite a real active application key
+    /// (e.g. when the user clicks the taskbar or Stop button at the end of an autonomous task).
+    /// </summary>
+    public static bool IsShellFallbackAppKey(string? appKey)
+    {
+        var k = (appKey ?? string.Empty).Trim().ToLowerInvariant();
+        return k is "" or "explorer" or "desktop" or "shellexperiencehost" or "searchhost" or "startmenuexperiencehost" or "applicationframehost";
     }
 
     private AgentMemoryStore LoadInternal()

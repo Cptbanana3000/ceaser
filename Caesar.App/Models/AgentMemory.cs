@@ -133,6 +133,15 @@ public sealed class LearnedLesson
     public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
+public sealed class SavedReflexScript
+{
+    public string Name { get; set; } = string.Empty;
+    public string Code { get; set; } = string.Empty;
+    public string Notes { get; set; } = string.Empty;
+    public double BestFps { get; set; }
+    public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
 public sealed class AppMemoryProfile
 {
     public string AppKey { get; set; } = string.Empty;
@@ -141,6 +150,7 @@ public sealed class AppMemoryProfile
     public int CorrectedFailures { get; set; }
     public List<LearnedLesson> Lessons { get; set; } = new();
     public Dictionary<string, LearnedGridCalibration> Grids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, SavedReflexScript> ReflexScripts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public DateTime LastUpdatedUtc { get; set; } = DateTime.UtcNow;
 }
 

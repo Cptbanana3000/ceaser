@@ -247,4 +247,108 @@ public sealed class AutonomousAgentTests
         Assert.Equal(2, res.Lessons.Count);
         Assert.Contains("mate-in-2", res.Summary);
     }
+
+    [Fact]
+    public async Task LocalReflexEngine_RunsRealTimeCaptureLoopAndBlocksUnsafeCode()
+    {
+        // Safety checks
+        var (unsafeOk, violation) = LocalReflexEngine.ValidateReflexCode("import ctypes\nprint('x')");
+        Assert.False(unsafeOk);
+        Assert.NotNull(violation);
+
+        var (subOk, _) = LocalReflexEngine.ValidateReflexCode("import subprocess\nsubprocess.run(['calc'])");
+        Assert.False(subOk);
+
+        // Live real-time GDI ROI capture + NumPy diff test (no input injected during unit test)
+        var engine = new LocalReflexEngine();
+        var script = """
+            import caesar_rt as rt
+            import numpy as np
+            import time
+
+            prev = None
+            frames = 0
+            while not rt.should_stop() and frames < 25:
+                t0 = time.perf_counter()
+                img = rt.grab_roi(200, 200, 550, 550, max_width=200)
+                assert img.ndim == 3 and img.shape[2] == 3 and img.dtype == np.uint8
+                diff = rt.frame_diff(prev, img) if prev is not None else 0.0
+                prev = img
+                frames += 1
+                rt.sleep_fps(t0, 60)
+
+            rt.log(f"CAPTURED={frames} SHAPE={prev.shape[0]}x{prev.shape[1]}")
+            rt.log("STOP_REASON: unit_test_ok")
+            """;
+
+        var res = await engine.RunAsync("unit_capture_probe", script, durationSec: 4);
+        Assert.True(res.Ok, $"Reflex failed: {res.Error} | telemetry={string.Join("; ", res.TelemetryTail)}");
+        Assert.Equal("unit_test_ok", res.StopReason);
+        Assert.True(res.AvgFps >= 15.0, $"Expected >=15 FPS, got {res.AvgFps:0.0} FPS");
+        Assert.Contains(res.TelemetryTail, line => line.Contains("CAPTURED=25"));
+    }
+
+    [Fact]
+    public void AgentMemoryService_SavesReflexScriptsAndFiltersShellFallbackKeys()
+    {
+        Assert.True(AgentMemoryService.IsShellFallbackAppKey("explorer"));
+        Assert.True(AgentMemoryService.IsShellFallbackAppKey("desktop"));
+        Assert.False(AgentMemoryService.IsShellFallbackAppKey("lichess.org"));
+        Assert.False(AgentMemoryService.IsShellFallbackAppKey("poki.com"));
+
+        Assert.Equal("web:subway-surfers",
+            AgentMemoryService.ResolveAppKey("Subway Surfers - Play Online for Free! - Brave", "brave"));
+
+        var tempFile = Path.Combine(Path.GetTempPath(), $"caesar_reflex_mem_{Guid.NewGuid():N}.json");
+        try
+        {
+            var svc = new AgentMemoryService(tempFile);
+            svc.SaveReflexScript("web:subway-surfers", "lane_dodger_v1", "import caesar_rt as rt\nprint('ok')", "48 FPS lane dodger", 48.2);
+            svc.SaveReflexScript("explorer", "should_ignore", "print(1)", "ignored", 30);
+
+            var recall = svc.FormatRecallContext("web:subway-surfers");
+            Assert.Contains("saved_reflex 'lane_dodger_v1'", recall);
+            Assert.Contains("48 FPS", recall);
+            Assert.Contains("import caesar_rt as rt", recall);
+            Assert.Equal(string.Empty, svc.FormatRecallContext("explorer"));
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void AutonomousPlannerClient_ParsesRunRealtimeReflexAndUses8192TokensOnMedium()
+    {
+        var payload = AutonomousPlannerClient.BuildPlanRequestPayload(
+            "gemini-4-hydrogen", "Play Subway Surfers", "Subway Surfers - Brave",
+            null, Array.Empty<string>(), Array.Empty<string>(), null,
+            new byte[] { 1, 2, 3 }, null, thinkingLevel: "MEDIUM");
+        Assert.Equal(8192, payload["generationConfig"]?["maxOutputTokens"]?.GetValue<int>());
+
+        var raw = """
+        {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "text": "{\"observation\":\"Subway Surfers running\",\"threat_check\":\"Low barrier approaching\",\"complexity\":\"normal\",\"status\":\"acting\",\"actions\":[{\"type\":\"run_realtime_reflex\",\"name\":\"subway_v1\",\"duration_sec\":22,\"code\":\"import caesar_rt as rt\",\"label\":\"Fast dodger\"}]}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+        """;
+
+        var plan = AutonomousPlannerClient.ParsePlanResponse(raw);
+        Assert.True(plan.ParseOk);
+        Assert.Single(plan.Actions);
+        Assert.Equal("run_realtime_reflex", plan.Actions[0].Type);
+        Assert.Equal("subway_v1", plan.Actions[0].Name);
+        Assert.Equal(22, plan.Actions[0].DurationSec);
+        Assert.Equal("import caesar_rt as rt", plan.Actions[0].Code);
+    }
 }

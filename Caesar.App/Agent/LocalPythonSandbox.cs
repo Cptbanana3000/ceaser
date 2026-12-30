@@ -54,7 +54,7 @@ public sealed class LocalPythonSandbox
 
     public async Task<PythonSandboxResult> ExecuteAsync(
         string code,
-        int timeoutMs = 6000,
+        int timeoutMs = 8000,
         CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
@@ -136,7 +136,7 @@ public sealed class LocalPythonSandbox
         }
     }
 
-    private string? ResolvePythonExecutable()
+    public string? ResolvePythonExecutable()
     {
         if (!string.IsNullOrWhiteSpace(_cachedPythonExe) && File.Exists(_cachedPythonExe))
             return _cachedPythonExe;

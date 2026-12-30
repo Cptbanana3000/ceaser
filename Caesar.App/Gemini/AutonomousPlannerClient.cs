@@ -26,6 +26,8 @@ public sealed class PlannedAction
     public int DeltaY { get; set; }
     public int Milliseconds { get; set; } = 300;
     public string Code { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public int DurationSec { get; set; } = 18;
     public string Label { get; set; } = string.Empty;
 }
 
@@ -174,7 +176,7 @@ public sealed class AutonomousPlannerClient : IDisposable
         var genConfig = new JsonObject
         {
             ["temperature"] = 0.1,
-            ["maxOutputTokens"] = normThinking == "LOW" ? 2048 : 4096,
+            ["maxOutputTokens"] = normThinking == "LOW" ? 2560 : 8192,
             ["mediaResolution"] = "MEDIA_RESOLUTION_HIGH",
             ["responseMimeType"] = "application/json",
             ["thinkingConfig"] = new JsonObject
@@ -355,6 +357,8 @@ public sealed class AutonomousPlannerClient : IDisposable
                         DeltaY = (int)Math.Round(GetDouble(a, "delta_y", -3)),
                         Milliseconds = Math.Clamp((int)Math.Round(GetDouble(a, "milliseconds", 300)), 40, 3000),
                         Code = GetStr(a, "code"),
+                        Name = GetStr(a, "name", "reflex_controller"),
+                        DurationSec = Math.Clamp((int)Math.Round(GetDouble(a, "duration_sec", 18)), 2, 60),
                         Label = GetStr(a, "label")
                     };
 
@@ -549,25 +553,44 @@ SUPPORTED ACTION TYPES:
 - `launch_app`: { "type": "launch_app", "target": "brave" }
 - `focus_window`: { "type": "focus_window", "target": "lichess" }
 - `blender_run_python`: { "type": "blender_run_python", "code": "import bpy...", "label": "..." }
-- `run_python`: { "type": "run_python", "code": "print(...)", "label": "Verify calculation/tactics" } — Runs fast (<300ms) local Python 3 computation in a safe sandbox (stdlib + numpy) and feeds stdout straight back to you on the same screenshot! Use this for complex math, geometry, puzzle/CSP solving, or verifying sharp tactical lines / mate-in-2 checks when accuracy really matters!
+- `run_python`: { "type": "run_python", "code": "print(...)", "label": "Verify calculation/tactics" } — Runs fast (<400ms) local Python 3 computation in a safe sandbox (stdlib + numpy) and feeds stdout straight back to you on the same screenshot!
+- `run_realtime_reflex`: { "type": "run_realtime_reflex", "name": "game_reflex_v1", "duration_sec": 18, "code": "import caesar_rt as rt, numpy as np, time\n...", "label": "30-60 FPS local reflex controller" } — SYSTEM-0 REAL-TIME MOTOR BRAIN! Launches a local 30–60 FPS (~15–25ms/frame) vision+input loop with ZERO cloud latency per frame!
 
 CRITICAL INTELLIGENCE & SELF-VERIFICATION RULES:
 1. NEVER HALLUCINATE PROGRESS: Trust ONLY what you actually see in the current screenshot and the RECENT STEP HISTORY pixel-diff results. If the last step says `NO_VISUAL_CHANGE`, your previous action FAILED — diagnose why and fix it immediately!
-2. MANDATORY BLUNDER & THREAT AUDIT (`threat_check`):
-   - BEFORE committing any action in a tactical game, puzzle, or critical workflow, explicitly check:
-     (a) What is the opponent's immediate forcing threat (check, mate-in-1, mate-in-2, Queen+Rook battery on my King, pinned piece, fork, or hanging piece)?
-     (b) After my candidate move, can the opponent capture my piece, give check, or deliver mate in 1 or 2 moves?
-     (c) If the position is sharp (exposed King, heavy pieces aimed at King, tactical sacrifice, endgame promotion race), set `"complexity": "high"` so Caesar automatically uses deeper thinking! You may also emit a single `run_python` action (pure Python 3) to verify a sharp tactical/combinatorial calculation before clicking!
-3. GRID CALIBRATION (FOR ANY BOARD / TABLE / GRID APP — CHESS, CHECKERS, MINESWEEPER, WORDLE, SHEETS):
+2. SYSTEM 0 — REAL-TIME ACTION / ARCADE / REFLEX GAMES (Subway Surfers, Chrome Dino, Flappy Bird, runners, platformers, rhythm, dodging):
+   - NEVER try to play fast real-time games frame-by-frame using cloud `press_hotkey` or `drag` — every cloud turn takes 2–4 seconds, so the player will ALWAYS die before reacting!
+   - Instead, act as **COACH + ENGINEER**:
+     (a) First click Play / dismiss menus / focus the game canvas if not already running.
+     (b) Immediately emit `run_realtime_reflex` with a concise, fast Python 3 + NumPy script using `import caesar_rt as rt` (do NOT import `ctypes`, `subprocess`, `socket`, `urllib`, or write files — use ONLY `caesar_rt`, `numpy`, `math`, `time`, `collections`).
+     (c) Available `caesar_rt` API (all screen coordinates are normalized `0..1000`):
+         - `img = rt.grab_roi(left, top, right, bottom, max_width=220)` -> `np.ndarray` `(H, W, 3)` RGB uint8 in ~4ms!
+         - `rt.tap("up"|"down"|"left"|"right"|"space"|"w"|"a"|"s"|"d", hold_ms=42)` -> hardware-scancode key tap (works in WebGL/Unity/DirectInput!).
+         - `rt.key_down(k)` / `rt.key_up(k)` -> continuous hold.
+         - `rt.swipe(x1, y1, x2, y2, duration_ms=70)` -> fast mouse swipe (useful if an HTML5 mobile-port game responds better to swipes).
+         - `rt.click(x, y)` / `rt.focus_point(x, y)` -> fast normalized click.
+         - `rt.frame_diff(prev_img, img)` -> float (0..255) mean abs pixel diff.
+         - `while not rt.should_stop():` -> clean loop guard (stops automatically on timeout, user pause, or Ctrl+Shift+Esc).
+         - `rt.sleep_fps(t0, 45)` -> paces loop at ~45 FPS and logs live `[RT_STAT]` telemetry.
+         - `rt.log("...")` -> sends diagnostic messages back to you!
+     (d) ALWAYS include an early-exit check when the screen becomes static (Game Over / Tutorial pause / Ad): e.g., if `rt.frame_diff(prev, img) < 1.2` for ~25–35 consecutive frames (~0.8s), call `rt.log("STOP_REASON: static_or_gameover")` and `break`!
+     (e) For obstacle/lane-dodging games: focus the canvas once (`rt.focus_point(cx, cy)`), compute obstacle presence in ahead-of-player detection bands (comparing color/brightness/edge energy vs track background or across left/center/right lanes), apply a short action cooldown (0.18–0.30s) so you don't spam-jump, and log actions taken.
+     (f) When `run_realtime_reflex` returns, inspect the fresh screenshot + telemetry: if you died or got stuck on a tutorial/barrier, diagnose WHY (timing too late/early, wrong ROI, need swipe vs key, missed tall vs low obstacle), **tune your reflex script**, click Play Again if needed, and launch v2! If memory already contains a `[saved_reflex]` script for this app, reuse or improve it!
+3. SYSTEM 2 — PROACTIVE PYTHON VERIFICATION (`run_python`) & MANDATORY BLUNDER AUDIT (`threat_check`):
+   - BEFORE committing any action in a tactical game, puzzle, or critical workflow, explicitly audit:
+     (a) Opponent's immediate forcing threat (check, mate-in-1/2, Queen+Rook battery, pinned defender, fork, hanging piece).
+     (b) After your candidate move, can the opponent capture your piece, give check, or mate in 1–2 moves?
+     (c) **PROACTIVELY USE `run_python` IN SHARP POSITIONS, MIDGAME/ENDGAME CHESS, AND PUZZLES!** When a chess position is sharp, tactical, or in the middlegame/endgame (or after a failed/illegal move), emit a `run_python` step (pure Python 3, ~30–50 lines) that encodes the board/pieces, checks legal moves & unobstructed paths for sliding pieces, filters out moves that hang material or walk into check/mate, and scores candidate replies (2–3 ply minimax) in <400ms! Also set `"complexity": "high"` on sharp positions.
+4. GRID CALIBRATION (FOR ANY BOARD / TABLE / GRID APP — CHESS, CHECKERS, MINESWEEPER, WORDLE, SHEETS):
    - Measure the EXACT outer border of the playable grid using the 0..1000 orange coordinate grid and output `calibrate_grid`.
    - For chess: `flipped: false` if White pieces / rank 1 are at the BOTTOM (`a1` bottom-left, `h8` top-right); `flipped: true` if Black pieces / rank 8 are at the BOTTOM (`h8` bottom-left, `a1` top-right).
    - ALWAYS prefer two `grid_click` actions (`from` -> `to`) over `drag` on board games.
-4. TURN-BASED GAMES & CLEAN COMPLETION:
+5. TURN-BASED GAMES & CLEAN COMPLETION:
    - Check ALL turn clues: active/highlighted clock (bottom clock = YOUR clock), move list on the right, and highlighted last-move squares.
    - Set `watch_roi` tightly to the **board ONLY** (EXCLUDING ticking clocks!) so Caesar's 200ms local watcher ignores clock ticks and wakes up the instant the opponent moves.
    - When you emit a legal move on your turn, set `"wait_for_change_after": true`.
    - **STRICT COMPLETION RULE:** Once a game clearly ends (Checkmate, Stalemate, Draw, Resignation, Time out, Victory/Defeat banner), set `"status": "completed"`, announce the result in `"speech_update"`, and STOP! Do **NOT** click `REMATCH` or `NEW OPPONENT` unless the user's goal explicitly asked to play multiple games or specifically asked to start a new game from an already-ended screen!
-5. SELF-LEARNING:
+6. SELF-LEARNING:
    - Whenever you recover from a mistake or discover an important app/UI behavior, include a concise `"lesson_learned"` so Caesar remembers it permanently!
 """;
 

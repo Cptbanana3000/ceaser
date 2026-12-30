@@ -237,15 +237,16 @@ public sealed class InputController
         foreach (var vk in vks)
         {
             SendVirtualKey(vk, false);
-            await Task.Delay(12, ct);
+            await Task.Delay(14, ct);
         }
 
-        await Task.Delay(20, ct);
+        // 42ms hold ensures 30/60 FPS WebGL/Unity/DirectInput game loops reliably register the keydown frame.
+        await Task.Delay(42, ct);
 
         for (int i = vks.Count - 1; i >= 0; i--)
         {
             SendVirtualKey(vks[i], true);
-            await Task.Delay(10, ct);
+            await Task.Delay(12, ct);
         }
     }
 
@@ -432,12 +433,22 @@ public sealed class InputController
         if (IsExtendedKey(vk))
             flags |= Win32Api.KEYEVENTF_EXTENDEDKEY;
 
+        // Populate hardware scan code (wScan) + CaesarExtraInfoTag so HTML5/WebGL/Unity/DirectInput
+        // games recognize arrow keys & WASD reliably and Caesar's safety hook identifies injected keys.
+        ushort scanCode = (ushort)Win32Api.MapVirtualKeyW(vk, Win32Api.MAPVK_VK_TO_VSC);
+
         var input = new Win32Api.INPUT
         {
             type = Win32Api.INPUT_KEYBOARD,
             U = new Win32Api.InputUnion
             {
-                ki = new Win32Api.KEYBDINPUT { wVk = vk, dwFlags = flags }
+                ki = new Win32Api.KEYBDINPUT
+                {
+                    wVk = vk,
+                    wScan = scanCode,
+                    dwFlags = flags,
+                    dwExtraInfo = (IntPtr)CaesarExtraInfoTag
+                }
             }
         };
         Win32Api.SendInput(1, new[] { input }, Marshal.SizeOf<Win32Api.INPUT>());

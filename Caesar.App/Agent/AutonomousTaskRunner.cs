@@ -24,6 +24,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
     private readonly BlenderBridgeClient _blenderBridge;
     private readonly AgentMemoryService _memory;
     private readonly LocalPythonSandbox _pythonSandbox = new();
+    private readonly LocalReflexEngine _reflexEngine;
 
     private CancellationTokenSource? _taskCts;
     private Task? _loopTask;
@@ -67,6 +68,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         _planner = planner;
         _blenderBridge = blenderBridge;
         _memory = memory;
+        _reflexEngine = new LocalReflexEngine(_pythonSandbox);
     }
 
     public async Task StartAsync(string goal, AppSettings settings, string? appHint = null)
@@ -199,6 +201,12 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
             ? AgentMemoryService.ResolveAppKey(appHint, initialProc)
             : AgentMemoryService.ResolveAppKey(initialTitle, initialProc);
 
+        // Track dominant non-shell app key across the entire run so clicking the taskbar/Stop button
+        // never hijacks post-task reflection into a bogus 'explorer' profile.
+        var appKeyStepCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (!AgentMemoryService.IsIgnoredInternalAppKey(activeAppKey) && !AgentMemoryService.IsShellFallbackAppKey(activeAppKey))
+            appKeyStepCounts[activeAppKey] = 1;
+
         _memory.RecordAutonomousRunStart(activeAppKey);
 
         foreach (var savedGrid in _memory.GetGridsForApp(activeAppKey))
@@ -229,7 +237,17 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 var (winTitle, procName) = GetActiveExternalWindowDescriptor();
                 var resolvedKey = AgentMemoryService.ResolveAppKey(winTitle, procName);
                 if (!AgentMemoryService.IsIgnoredInternalAppKey(resolvedKey))
-                    activeAppKey = resolvedKey;
+                {
+                    bool isShell = AgentMemoryService.IsShellFallbackAppKey(resolvedKey);
+                    bool currentIsShell = AgentMemoryService.IsShellFallbackAppKey(activeAppKey);
+                    if (!isShell || currentIsShell)
+                        activeAppKey = resolvedKey;
+
+                    if (!isShell)
+                    {
+                        appKeyStepCounts[resolvedKey] = appKeyStepCounts.TryGetValue(resolvedKey, out int c) ? c + 1 : 1;
+                    }
+                }
 
                 var memoryCtx = _memory.FormatRecallContext(activeAppKey);
 
@@ -382,7 +400,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
                     var pyAction = plan.Actions[0];
                     StatusUpdated?.Invoke($"Auto #{stepNum} · Computing (Python)...");
-                    var pyRes = await _pythonSandbox.ExecuteAsync(pyAction.Code, timeoutMs: 6000, ct: ct);
+                    var pyRes = await _pythonSandbox.ExecuteAsync(pyAction.Code, timeoutMs: 8000, ct: ct);
                     var pySummary = pyRes.Ok
                         ? $"PYTHON_OK ({pyRes.ElapsedMs}ms): {pyRes.Output}"
                         : $"PYTHON_ERR ({pyRes.ElapsedMs}ms): {pyRes.Error}";
@@ -390,6 +408,89 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     LogMessage?.Invoke(TranscriptSource.Tool, $"[PYTHON · {pyRes.ElapsedMs}ms] {Truncate(pyRes.Ok ? pyRes.Output : (pyRes.Error ?? "err"), 160)}");
                     history.Add($"Step {stepNum} ({pyAction.Label}): {pySummary}");
                     reusableObs = obs; // Reuse exact same frame so decision happens immediately!
+                    continue;
+                }
+
+                // 4b) SYSTEM-0 REAL-TIME LOCAL REFLEX ENGINE (`run_realtime_reflex`, 30-60 FPS zero-cloud loop!)
+                var reflexAction = plan.Actions.FirstOrDefault(a => a.Type == "run_realtime_reflex");
+                if (reflexAction is not null)
+                {
+                    if (!settings.EnablePythonSandbox)
+                    {
+                        history.Add($"Step {stepNum}: run_realtime_reflex disabled because Python Sandbox is off in Settings.");
+                        continue;
+                    }
+
+                    var modeReflex = ModeProvider?.Invoke() ?? AgentMode.Drive;
+                    if (modeReflex is AgentMode.Guide or AgentMode.DryRun)
+                    {
+                        history.Add($"Step {stepNum}: Skipped reflex '{reflexAction.Name}' in {modeReflex} mode.");
+                        await Task.Delay(1000, ct);
+                        continue;
+                    }
+
+                    consecutivePythonCalls = 0;
+                    var rName = string.IsNullOrWhiteSpace(reflexAction.Name) ? "reflex_v1" : reflexAction.Name;
+                    StatusUpdated?.Invoke($"Auto #{stepNum} · Reflex ({rName})...");
+                    LogMessage?.Invoke(TranscriptSource.Tool,
+                        $"[REFLEX START · {rName} · {reflexAction.DurationSec}s] {reflexAction.Label}");
+
+                    ReflexRunResult reflexRes;
+                    try
+                    {
+                        _safetyHooks.SetAgentDrivingState(true);
+                        reflexRes = await _reflexEngine.RunAsync(
+                            rName,
+                            reflexAction.Code,
+                            reflexAction.DurationSec,
+                            isPausedByHuman: IsPausedByHumanProvider,
+                            onLiveStatus: status => StatusUpdated?.Invoke($"Auto #{stepNum} · {status}"),
+                            ct: ct);
+                    }
+                    finally
+                    {
+                        _safetyHooks.SetAgentDrivingState(false);
+                    }
+
+                    var tailStr = reflexRes.TelemetryTail.Count > 0
+                        ? string.Join(" | ", reflexRes.TelemetryTail.TakeLast(6))
+                        : "(no telemetry)";
+
+                    if (reflexRes.Ok)
+                    {
+                        consecutiveFailures = 0;
+                        if (reflexRes.ActionCount > 0)
+                        {
+                            verifiedMovesCount++;
+                            _memory.RecordActionOutcome(activeAppKey, verifiedChanged: true);
+                        }
+
+                        if (reflexRes.ElapsedMs >= 4500 && reflexRes.ActionCount > 0)
+                        {
+                            _memory.SaveReflexScript(
+                                activeAppKey,
+                                rName,
+                                reflexAction.Code,
+                                $"{reflexAction.Label} ({reflexRes.AvgFps:0} FPS, {reflexRes.ActionCount} acts, reason={reflexRes.StopReason})",
+                                reflexRes.AvgFps);
+                        }
+
+                        LogMessage?.Invoke(TranscriptSource.System,
+                            $"[REFLEX DONE · {rName}] {reflexRes.ElapsedMs}ms · {reflexRes.AvgFps:0} FPS · {reflexRes.ActionCount} acts · reason={reflexRes.StopReason}");
+                        history.Add(
+                            $"Step {stepNum} REFLEX_OK '{rName}' ({reflexRes.ElapsedMs}ms, {reflexRes.AvgFps:0.0} FPS, {reflexRes.ActionCount} actions, stop={reflexRes.StopReason}): {Truncate(tailStr, 320)}");
+                    }
+                    else
+                    {
+                        consecutiveFailures++;
+                        LogMessage?.Invoke(TranscriptSource.System,
+                            $"[REFLEX ERR · {rName}] reason={reflexRes.StopReason} err={Truncate(reflexRes.Error ?? "failed", 160)}");
+                        history.Add(
+                            $"Step {stepNum} REFLEX_ERR '{rName}' ({reflexRes.ElapsedMs}ms, reason={reflexRes.StopReason}): {Truncate(reflexRes.Error ?? "failed", 220)} | telemetry: {Truncate(tailStr, 180)}");
+                    }
+
+                    // Immediately capture a fresh screenshot on the next iteration so Coach can inspect outcome & tune!
+                    await Task.Delay(120, ct);
                     continue;
                 }
 
@@ -489,9 +590,17 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
             _safetyHooks.SetAgentDrivingState(false);
 
             // Automatic Post-Task Self-Learning Reflection whenever a meaningful run (>= 4 steps) finishes!
-            if (history.Count >= 4 && !string.IsNullOrWhiteSpace(settings.EffectiveApiKey))
+            // Always attribute reflection to the dominant non-shell app key so stopping via taskbar never writes to 'explorer'.
+            var reflectionAppKey = appKeyStepCounts.Count > 0
+                ? appKeyStepCounts.OrderByDescending(kv => kv.Value).First().Key
+                : activeAppKey;
+
+            if (history.Count >= 4
+                && !string.IsNullOrWhiteSpace(settings.EffectiveApiKey)
+                && !AgentMemoryService.IsIgnoredInternalAppKey(reflectionAppKey)
+                && !AgentMemoryService.IsShellFallbackAppKey(reflectionAppKey))
             {
-                await RunPostTaskReflectionSafeAsync(settings, goal, activeAppKey, finalOutcome, history);
+                await RunPostTaskReflectionSafeAsync(settings, goal, reflectionAppKey, finalOutcome, history);
             }
 
             if (_isRunning)
