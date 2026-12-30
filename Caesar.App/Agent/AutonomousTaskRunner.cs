@@ -412,8 +412,8 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 }
 
                 // 4b) SYSTEM-0 REAL-TIME LOCAL REFLEX ENGINE (`run_realtime_reflex`, 30-60 FPS zero-cloud loop!)
-                var reflexAction = plan.Actions.FirstOrDefault(a => a.Type == "run_realtime_reflex");
-                if (reflexAction is not null)
+                int reflexIdx = plan.Actions.FindIndex(a => a.Type == "run_realtime_reflex");
+                if (reflexIdx >= 0)
                 {
                     if (!settings.EnablePythonSandbox)
                     {
@@ -424,16 +424,29 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     var modeReflex = ModeProvider?.Invoke() ?? AgentMode.Drive;
                     if (modeReflex is AgentMode.Guide or AgentMode.DryRun)
                     {
-                        history.Add($"Step {stepNum}: Skipped reflex '{reflexAction.Name}' in {modeReflex} mode.");
+                        history.Add($"Step {stepNum}: Skipped reflex '{plan.Actions[reflexIdx].Name}' in {modeReflex} mode.");
                         await Task.Delay(1000, ct);
                         continue;
                     }
 
+                    // CRITICAL: Execute any setup actions BEFORE the reflex loop (e.g. clicking PRESS TO PLAY,
+                    // dismissing a tutorial prompt like Press Arrow Key Down, or clicking Play Again)!
+                    string preExecNote = string.Empty;
+                    if (reflexIdx > 0)
+                    {
+                        var setupActions = plan.Actions.Take(reflexIdx).ToList();
+                        var (setupSummary, _, _) = await ExecutePlannedActionsAsync(
+                            setupActions, activeGrids, settings, stepNum, ct);
+                        preExecNote = $"Setup=[{setupSummary}] -> ";
+                        CaesarLogger.Info($"Auto #{stepNum} pre-reflex setup: {setupSummary}");
+                    }
+
+                    var reflexAction = plan.Actions[reflexIdx];
                     consecutivePythonCalls = 0;
                     var rName = string.IsNullOrWhiteSpace(reflexAction.Name) ? "reflex_v1" : reflexAction.Name;
                     StatusUpdated?.Invoke($"Auto #{stepNum} · Reflex ({rName})...");
                     LogMessage?.Invoke(TranscriptSource.Tool,
-                        $"[REFLEX START · {rName} · {reflexAction.DurationSec}s] {reflexAction.Label}");
+                        $"[REFLEX START · {rName} · {reflexAction.DurationSec}s] {preExecNote}{reflexAction.Label}");
 
                     ReflexRunResult reflexRes;
                     try
@@ -459,6 +472,10 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     if (reflexRes.Ok)
                     {
                         consecutiveFailures = 0;
+                        // Escalate Coach's next post-reflex review to MEDIUM thinking so Coach actually
+                        // inspects telemetry & upgrades obstacle handling instead of blindly re-running an old script!
+                        lastComplexity = "high";
+
                         if (reflexRes.ActionCount > 0)
                         {
                             verifiedMovesCount++;
@@ -478,15 +495,16 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                         LogMessage?.Invoke(TranscriptSource.System,
                             $"[REFLEX DONE · {rName}] {reflexRes.ElapsedMs}ms · {reflexRes.AvgFps:0} FPS · {reflexRes.ActionCount} acts · reason={reflexRes.StopReason}");
                         history.Add(
-                            $"Step {stepNum} REFLEX_OK '{rName}' ({reflexRes.ElapsedMs}ms, {reflexRes.AvgFps:0.0} FPS, {reflexRes.ActionCount} actions, stop={reflexRes.StopReason}): {Truncate(tailStr, 320)}");
+                            $"Step {stepNum} {preExecNote}REFLEX_OK '{rName}' ({reflexRes.ElapsedMs}ms, {reflexRes.AvgFps:0.0} FPS, {reflexRes.ActionCount} actions, stop={reflexRes.StopReason}): {Truncate(tailStr, 320)}");
                     }
                     else
                     {
                         consecutiveFailures++;
+                        lastComplexity = "high";
                         LogMessage?.Invoke(TranscriptSource.System,
                             $"[REFLEX ERR · {rName}] reason={reflexRes.StopReason} err={Truncate(reflexRes.Error ?? "failed", 160)}");
                         history.Add(
-                            $"Step {stepNum} REFLEX_ERR '{rName}' ({reflexRes.ElapsedMs}ms, reason={reflexRes.StopReason}): {Truncate(reflexRes.Error ?? "failed", 220)} | telemetry: {Truncate(tailStr, 180)}");
+                            $"Step {stepNum} {preExecNote}REFLEX_ERR '{rName}' ({reflexRes.ElapsedMs}ms, reason={reflexRes.StopReason}): {Truncate(reflexRes.Error ?? "failed", 220)} | telemetry: {Truncate(tailStr, 180)}");
                     }
 
                     // Immediately capture a fresh screenshot on the next iteration so Coach can inspect outcome & tune!

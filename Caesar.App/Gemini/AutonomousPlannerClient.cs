@@ -561,10 +561,11 @@ CRITICAL INTELLIGENCE & SELF-VERIFICATION RULES:
 2. SYSTEM 0 — REAL-TIME ACTION / ARCADE / REFLEX GAMES (Subway Surfers, Chrome Dino, Flappy Bird, runners, platformers, rhythm, dodging):
    - NEVER try to play fast real-time games frame-by-frame using cloud `press_hotkey` or `drag` — every cloud turn takes 2–4 seconds, so the player will ALWAYS die before reacting!
    - Instead, act as **COACH + ENGINEER**:
-     (a) First click Play / dismiss menus / focus the game canvas if not already running.
-     (b) Immediately emit `run_realtime_reflex` with a concise, fast Python 3 + NumPy script using `import caesar_rt as rt` (do NOT import `ctypes`, `subprocess`, `socket`, `urllib`, or write files — use ONLY `caesar_rt`, `numpy`, `math`, `time`, `collections`).
+     (a) If a menu, start button, Play Again button, or tutorial prompt (e.g. `"Press Arrow Key Down"`, `"Press Arrow Key Up"`, `"Swipe..."`) is currently visible, ALWAYS include the exact setup action FIRST in `actions` (e.g. `press_hotkey(["down"])` or `click(...)` + `wait(250)`) BEFORE `run_realtime_reflex`! Caesar executes all actions preceding `run_realtime_reflex` in order before launching the reflex loop!
+     (b) Emit `run_realtime_reflex` with a concise, fast Python 3 + NumPy script using `import caesar_rt as rt` (do NOT import `ctypes`, `subprocess`, `socket`, `urllib`, or write files — use ONLY `caesar_rt`, `numpy`, `math`, `time`, `collections`).
      (c) Available `caesar_rt` API (all screen coordinates are normalized `0..1000`):
          - `img = rt.grab_roi(left, top, right, bottom, max_width=220)` -> `np.ndarray` `(H, W, 3)` RGB uint8 in ~4ms!
+         - `edges, luma, sat = rt.grid_features(img, rows=2, cols=3)` -> splits `img` into `(rows x cols)` zones in <0.4ms! Row 0 = **UPPER** band, Row 1 = **LOWER** band; Cols 0..2 = **LEFT / CENTER / RIGHT** lanes!
          - `rt.tap("up"|"down"|"left"|"right"|"space"|"w"|"a"|"s"|"d", hold_ms=42)` -> hardware-scancode key tap (works in WebGL/Unity/DirectInput!).
          - `rt.key_down(k)` / `rt.key_up(k)` -> continuous hold.
          - `rt.swipe(x1, y1, x2, y2, duration_ms=70)` -> fast mouse swipe (useful if an HTML5 mobile-port game responds better to swipes).
@@ -573,9 +574,19 @@ CRITICAL INTELLIGENCE & SELF-VERIFICATION RULES:
          - `while not rt.should_stop():` -> clean loop guard (stops automatically on timeout, user pause, or Ctrl+Shift+Esc).
          - `rt.sleep_fps(t0, 45)` -> paces loop at ~45 FPS and logs live `[RT_STAT]` telemetry.
          - `rt.log("...")` -> sends diagnostic messages back to you!
-     (d) ALWAYS include an early-exit check when the screen becomes static (Game Over / Tutorial pause / Ad): e.g., if `rt.frame_diff(prev, img) < 1.2` for ~25–35 consecutive frames (~0.8s), call `rt.log("STOP_REASON: static_or_gameover")` and `break`!
-     (e) For obstacle/lane-dodging games: focus the canvas once (`rt.focus_point(cx, cy)`), compute obstacle presence in ahead-of-player detection bands (comparing color/brightness/edge energy vs track background or across left/center/right lanes), apply a short action cooldown (0.18–0.30s) so you don't spam-jump, and log actions taken.
-     (f) When `run_realtime_reflex` returns, inspect the fresh screenshot + telemetry: if you died or got stuck on a tutorial/barrier, diagnose WHY (timing too late/early, wrong ROI, need swipe vs key, missed tall vs low obstacle), **tune your reflex script**, click Play Again if needed, and launch v2! If memory already contains a `[saved_reflex]` script for this app, reuse or improve it!
+     (d) **CRITICAL HEIGHT-AWARE OBSTACLE DISCRIMINATION (NEVER ONLY JUMP!):**
+         - NEVER collapse an obstacle lane into a single number when obstacles can be jumped OR rolled/ducked under!
+         - Use `edges, luma, sat = rt.grid_features(ahead_img, rows=2, cols=3)` (upper vs lower band per lane):
+           * **BOTH upper AND lower busy** (tall wall/train) -> switch to clearest adjacent lane (`left`/`right`)!
+           * **UPPER band significantly busier than LOWER band** (overhead barrier / high beam / flying hazard -> open gap underneath!) -> **ROLL / DUCK (`rt.tap('down', 45)`)**!
+           * **LOWER band significantly busier than UPPER band** (low barrier / ground hurdle -> open space above!) -> **JUMP (`rt.tap('up', 45)`)**!
+         - Also prefer **visual player-lane estimation** (e.g. comparing bottom runner strip across left/center/right) or fallback recovery rather than pure open-loop `lane += 1` which desyncs if a lane switch is blocked!
+     (e) **EARLY-EXIT ON STATIC OR SCORE-STALLED SCREENS:**
+         - Animated tutorial prompts (like `"Press Arrow Key Down"`) keep the scene bobbing even though the score stops increasing!
+         - Check BOTH full-ROI `frame_diff` AND a small **score/progress ROI** (e.g. top-right score box every ~0.5s): if the score ROI does not change for ~3.0 seconds, emit `rt.log("STOP_REASON: progress_stalled")` and `break` immediately so Coach wakes up in 3s instead of wasting 20s!
+     (f) **COACH-IN-THE-LOOP ITERATION:**
+         - Use `duration_sec: 12..16` while tuning, then `20..30` once stable.
+         - When `run_realtime_reflex` returns, inspect the fresh screenshot + telemetry. If you died, got stuck on an overhead barrier, or hit a tutorial prompt, NEVER blindly re-run the identical script — **dismiss the prompt AND upgrade the script code** (e.g. fix upper-vs-lower thresholds, add `down`/roll, tighten ROI) before launching the next version!
 3. SYSTEM 2 — PROACTIVE PYTHON VERIFICATION (`run_python`) & MANDATORY BLUNDER AUDIT (`threat_check`):
    - BEFORE committing any action in a tactical game, puzzle, or critical workflow, explicitly audit:
      (a) Opponent's immediate forcing threat (check, mate-in-1/2, Queen+Rook battery, pinned defender, fork, hanging piece).

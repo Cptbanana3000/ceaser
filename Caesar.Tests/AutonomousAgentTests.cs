@@ -272,6 +272,8 @@ public sealed class AutonomousAgentTests
                 t0 = time.perf_counter()
                 img = rt.grab_roi(200, 200, 550, 550, max_width=200)
                 assert img.ndim == 3 and img.shape[2] == 3 and img.dtype == np.uint8
+                edges, luma, sat = rt.grid_features(img, rows=2, cols=3)
+                assert edges.shape == (2, 3) and luma.shape == (2, 3) and sat.shape == (2, 3)
                 diff = rt.frame_diff(prev, img) if prev is not None else 0.0
                 prev = img
                 frames += 1
