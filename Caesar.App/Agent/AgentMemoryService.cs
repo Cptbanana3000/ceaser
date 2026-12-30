@@ -114,7 +114,7 @@ public sealed class AgentMemoryService
 
     public void RecordLesson(string appKey, string lessonText, string category = "correction")
     {
-        if (string.IsNullOrWhiteSpace(lessonText)) return;
+        if (string.IsNullOrWhiteSpace(lessonText) || IsIgnoredInternalAppKey(appKey)) return;
         var clean = lessonText.Trim();
         if (clean.Length > 260) clean = clean[..260] + "...";
 
@@ -158,7 +158,7 @@ public sealed class AgentMemoryService
 
     public void SaveGridCalibration(string appKey, LearnedGridCalibration grid)
     {
-        if (grid is null || !grid.Bounds.IsValid || string.IsNullOrWhiteSpace(grid.Name)) return;
+        if (grid is null || !grid.Bounds.IsValid || string.IsNullOrWhiteSpace(grid.Name) || IsIgnoredInternalAppKey(appKey)) return;
         lock (_lock)
         {
             var profile = GetOrCreateProfile(appKey);
@@ -202,6 +202,7 @@ public sealed class AgentMemoryService
 
     public void RecordActionOutcome(string appKey, bool verifiedChanged, bool wasRetryCorrection = false)
     {
+        if (IsIgnoredInternalAppKey(appKey)) return;
         lock (_lock)
         {
             var profile = GetOrCreateProfile(appKey);
@@ -217,6 +218,7 @@ public sealed class AgentMemoryService
 
     public void RecordAutonomousRunStart(string appKey)
     {
+        if (IsIgnoredInternalAppKey(appKey)) return;
         lock (_lock)
         {
             var profile = GetOrCreateProfile(appKey);
@@ -286,6 +288,12 @@ public sealed class AgentMemoryService
             .Where(t => t.Length >= 3)
             .ToHashSet();
 
+    public static bool IsIgnoredInternalAppKey(string? appKey)
+    {
+        var k = (appKey ?? string.Empty).Trim().ToLowerInvariant();
+        return k is "caesar" or "caesar.app" or "freefall" or "freefall.app";
+    }
+
     private AgentMemoryStore LoadInternal()
     {
         try
@@ -295,7 +303,20 @@ public sealed class AgentMemoryService
                 var json = File.ReadAllText(_path);
                 var loaded = JsonSerializer.Deserialize<AgentMemoryStore>(json, JsonOpts);
                 if (loaded is not null)
+                {
+                    // Clean up any legacy self-focus profile entries (e.g. clicking Caesar's own floating pill)
+                    var bogusKeys = loaded.Profiles.Keys.Where(IsIgnoredInternalAppKey).ToList();
+                    if (bogusKeys.Count > 0)
+                    {
+                        foreach (var bk in bogusKeys) loaded.Profiles.Remove(bk);
+                        try
+                        {
+                            File.WriteAllText(_path, JsonSerializer.Serialize(loaded, JsonOpts));
+                        }
+                        catch { }
+                    }
                     return loaded;
+                }
             }
         }
         catch (Exception ex)

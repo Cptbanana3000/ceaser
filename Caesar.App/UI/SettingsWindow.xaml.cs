@@ -28,6 +28,8 @@ public partial class SettingsWindow : Window
         LiveModelBox.Text = current.LiveModel;
         VisionModelBox.Text = current.VisionModel;
         PlannerModelBox.Text = string.IsNullOrWhiteSpace(current.PlannerModel) ? "gemini-4-hydrogen" : current.PlannerModel;
+        PlannerThinkingBox.Text = string.IsNullOrWhiteSpace(current.PlannerThinkingProfile) ? "Adaptive" : current.PlannerThinkingProfile;
+        PythonSandboxCheck.IsChecked = current.EnablePythonSandbox;
         VoiceBox.Text = current.VoiceName;
         VadSpeedBox.Text = current.VadSpeedProfile;
         ThinkingBox.Text = current.ThinkingLevel;
@@ -105,6 +107,8 @@ public partial class SettingsWindow : Window
         ResultSettings.LiveModel = string.IsNullOrWhiteSpace(LiveModelBox.Text) ? "gemini-live-1" : LiveModelBox.Text.Trim();
         ResultSettings.VisionModel = string.IsNullOrWhiteSpace(VisionModelBox.Text) ? "gemini-3.5-flash-lite" : VisionModelBox.Text.Trim();
         ResultSettings.PlannerModel = string.IsNullOrWhiteSpace(PlannerModelBox.Text) ? "gemini-4-hydrogen" : PlannerModelBox.Text.Trim();
+        ResultSettings.PlannerThinkingProfile = string.IsNullOrWhiteSpace(PlannerThinkingBox.Text) ? "Adaptive" : PlannerThinkingBox.Text.Trim();
+        ResultSettings.EnablePythonSandbox = PythonSandboxCheck.IsChecked == true;
         ResultSettings.VoiceName = string.IsNullOrWhiteSpace(VoiceBox.Text) ? "Charon" : VoiceBox.Text.Trim();
         ResultSettings.VadSpeedProfile = string.IsNullOrWhiteSpace(VadSpeedBox.Text) ? "Snappy" : VadSpeedBox.Text.Trim();
         ResultSettings.ThinkingLevel = string.IsNullOrWhiteSpace(ThinkingBox.Text) ? "MINIMAL" : ThinkingBox.Text.Trim().ToUpperInvariant();

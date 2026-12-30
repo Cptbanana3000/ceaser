@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Text;
 using Caesar.App.Gemini;
 using Caesar.App.Models;
 using Caesar.App.Native;
@@ -9,8 +8,9 @@ namespace Caesar.App.Agent;
 
 /// <summary>
 /// Caesar's persistent System-2 Closed-Loop Autonomous Agent:
-/// Observe (full + native-res cropped grid) -> Reason (gemini-4-hydrogen) -> Act -> Verify (ROI pixel diff)
-/// -> Watch (0ms-API 200ms local ROI watcher) -> Learn (AgentMemoryService).
+/// Observe (full + native-res cropped grid) -> Threat-Check & Reason (gemini-4-hydrogen)
+/// -> Compute (safe local Python sandbox) -> Act -> Smart Verify (ROI vs Full-Screen)
+/// -> Watch (0ms-API 45s local ROI watcher) -> Post-Task Reflection & Self-Learning (AgentMemoryService).
 /// </summary>
 public sealed class AutonomousTaskRunner : IAsyncDisposable
 {
@@ -23,12 +23,16 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
     private readonly AutonomousPlannerClient _planner;
     private readonly BlenderBridgeClient _blenderBridge;
     private readonly AgentMemoryService _memory;
+    private readonly LocalPythonSandbox _pythonSandbox = new();
 
     private CancellationTokenSource? _taskCts;
     private Task? _loopTask;
     private readonly ConcurrentQueue<string> _guidanceQueue = new();
     private volatile bool _isRunning;
     private string _currentGoal = string.Empty;
+
+    private string _lastExternalTitle = "Desktop";
+    private string _lastExternalProc = "explorer";
 
     public bool IsRunning => _isRunning;
     public string CurrentGoal => _currentGoal;
@@ -75,8 +79,8 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         _taskCts = new CancellationTokenSource();
         _isRunning = true;
         TaskStateChanged?.Invoke(true, _currentGoal);
-        CaesarLogger.Info($"AutonomousTaskRunner started: goal='{_currentGoal}' planner={settings.PlannerModel}");
-        LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS] Started ({settings.PlannerModel}): {_currentGoal}");
+        CaesarLogger.Info($"AutonomousTaskRunner started: goal='{_currentGoal}' planner={settings.PlannerModel} profile={settings.PlannerThinkingProfile} python={settings.EnablePythonSandbox}");
+        LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS] Started ({settings.PlannerModel} · {settings.PlannerThinkingProfile}): {_currentGoal}");
 
         _planner.WarmUpInBackground();
         _loopTask = Task.Run(() => RunLoopAsync(_currentGoal, settings, appHint, _taskCts.Token));
@@ -115,6 +119,63 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         }
     }
 
+    public static string ResolveThinkingLevel(
+        string profile,
+        string lastComplexity,
+        int consecutiveFailures,
+        int verifiedMovesCount)
+    {
+        var p = (profile ?? "Adaptive").Trim().ToLowerInvariant();
+        bool isSharp = lastComplexity.Equals("high", StringComparison.OrdinalIgnoreCase);
+
+        if (p == "deep")
+        {
+            return (consecutiveFailures >= 1 || isSharp) ? "HIGH" : "MEDIUM";
+        }
+        if (p == "fast")
+        {
+            return consecutiveFailures >= 1 ? "MEDIUM" : "LOW";
+        }
+
+        // Default "Adaptive":
+        // - 2+ consecutive failures -> HIGH
+        // - 1st retry OR sharp/complex position OR mid/late game (>= 10 moves) -> MEDIUM
+        // - Opening / routine steps -> LOW
+        if (consecutiveFailures >= 2) return "HIGH";
+        if (consecutiveFailures >= 1 || isSharp || verifiedMovesCount >= 10) return "MEDIUM";
+        return "LOW";
+    }
+
+    /// <summary>
+    /// Determines whether post-action verification should inspect the tight ROI (e.g. chessboard)
+    /// or the full screen (e.g. when clicking buttons outside the board like NEW OPPONENT or navigating).
+    /// </summary>
+    public static bool ShouldVerifyInsideRoi(IReadOnlyList<PlannedAction> actions, NormalizedRect? roi)
+    {
+        if (roi is null || !roi.IsValid || actions.Count == 0)
+            return false;
+
+        foreach (var a in actions)
+        {
+            if (a.Type is "launch_app" or "focus_window" or "press_hotkey" or "type_text" or "scroll" or "click_target")
+                return false;
+
+            if (a.Type == "click")
+            {
+                bool inside = a.X >= roi.Left - 10 && a.X <= roi.Right + 10
+                           && a.Y >= roi.Top - 10 && a.Y <= roi.Bottom + 10;
+                if (!inside) return false;
+            }
+            else if (a.Type == "drag")
+            {
+                bool inside = a.StartX >= roi.Left - 10 && a.StartX <= roi.Right + 10
+                           && a.StartY >= roi.Top - 10 && a.StartY <= roi.Bottom + 10;
+                if (!inside) return false;
+            }
+        }
+        return true;
+    }
+
     private async Task RunLoopAsync(string goal, AppSettings settings, string? appHint, CancellationToken ct)
     {
         var history = new List<string>();
@@ -124,19 +185,23 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         LearnedGridCalibration? primaryGrid = null;
 
         int stepNum = 0;
+        int verifiedMovesCount = 0;
         int consecutiveFailures = 0;
-        int consecutiveWaitHeartbeats = 0;
-        const int maxSteps = 250; // Supports full 80+ move chess games or long Blender builds!
+        int consecutivePythonCalls = 0;
+        string lastComplexity = "normal";
+        string finalOutcome = "Stopped by user";
+        PlannerObservationFrames? reusableObs = null;
 
-        var (initialTitle, initialProc) = GetActiveWindowDescriptor();
-        var initialAppKey = !string.IsNullOrWhiteSpace(appHint)
+        const int maxSteps = 250;
+
+        var (initialTitle, initialProc) = GetActiveExternalWindowDescriptor();
+        var activeAppKey = !string.IsNullOrWhiteSpace(appHint)
             ? AgentMemoryService.ResolveAppKey(appHint, initialProc)
             : AgentMemoryService.ResolveAppKey(initialTitle, initialProc);
 
-        _memory.RecordAutonomousRunStart(initialAppKey);
+        _memory.RecordAutonomousRunStart(activeAppKey);
 
-        // Pre-load any previously learned calibrated grids for this app!
-        foreach (var savedGrid in _memory.GetGridsForApp(initialAppKey))
+        foreach (var savedGrid in _memory.GetGridsForApp(activeAppKey))
         {
             activeGrids[savedGrid.Name] = savedGrid;
             primaryGrid ??= savedGrid;
@@ -147,7 +212,6 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         {
             while (!ct.IsCancellationRequested && stepNum < maxSteps)
             {
-                // Respect human takeover / pause cleanly without aborting the goal!
                 if (IsPausedByHumanProvider?.Invoke() == true)
                 {
                     StatusUpdated?.Invoke("Auto · Paused (Human Override)");
@@ -155,7 +219,6 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     continue;
                 }
 
-                // Drain any live user spoken guidance
                 while (_guidanceQueue.TryDequeue(out var g))
                 {
                     activeGuidance.Add(g);
@@ -163,29 +226,37 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 }
 
                 stepNum++;
-                var (winTitle, procName) = GetActiveWindowDescriptor();
-                var appKey = AgentMemoryService.ResolveAppKey(winTitle, procName);
-                var memoryCtx = _memory.FormatRecallContext(appKey);
+                var (winTitle, procName) = GetActiveExternalWindowDescriptor();
+                var resolvedKey = AgentMemoryService.ResolveAppKey(winTitle, procName);
+                if (!AgentMemoryService.IsIgnoredInternalAppKey(resolvedKey))
+                    activeAppKey = resolvedKey;
 
-                // Adaptive thinking escalation: LOW normally, MEDIUM automatically when retrying a failed verification!
-                string thinkingLevel = consecutiveFailures >= 1 ? "MEDIUM" : "LOW";
+                var memoryCtx = _memory.FormatRecallContext(activeAppKey);
+
+                string thinkingLevel = ResolveThinkingLevel(
+                    settings.PlannerThinkingProfile,
+                    lastComplexity,
+                    consecutiveFailures,
+                    verifiedMovesCount);
+
                 StatusUpdated?.Invoke(consecutiveFailures >= 1
                     ? $"Auto #{stepNum} · Self-correcting ({thinkingLevel})..."
-                    : $"Auto #{stepNum} · Thinking...");
+                    : $"Auto #{stepNum} · Thinking ({thinkingLevel})...");
 
-                // 1) OBSERVE: Full desktop grid + razor-sharp native-res cropped grid (if calibrated)
-                var obs = _screenCapture.CapturePlannerObservation(
+                // 1) OBSERVE (reuse screenshot immediately after pure-computation run_python step!)
+                var obs = reusableObs ?? _screenCapture.CapturePlannerObservation(
                     activeGrid: primaryGrid,
                     watchRoi: watchRoi);
+                reusableObs = null;
 
                 var planSw = Stopwatch.StartNew();
                 var plan = await _planner.PlanNextStepAsync(
                     settings.EffectiveApiKey,
                     settings.PlannerModel,
                     goal,
-                    $"\"{winTitle}\" (process: {procName}, appKey: {appKey})",
+                    $"\"{winTitle}\" (process: {procName}, appKey: {activeAppKey})",
                     memoryCtx,
-                    history.TakeLast(10).ToList(),
+                    history.TakeLast(14).ToList(),
                     activeGuidance,
                     primaryGrid,
                     obs.FullDesktopJpeg,
@@ -203,6 +274,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     history.Add(errText);
                     if (consecutiveFailures >= 4)
                     {
+                        finalOutcome = $"Stopped after repeated planner errors: {plan.Error}";
                         SpeechUpdateRequested?.Invoke("I hit repeated planning errors and paused the task.");
                         break;
                     }
@@ -210,16 +282,20 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     continue;
                 }
 
-                CaesarLogger.Info($"Auto #{stepNum} ({planSw.ElapsedMilliseconds}ms, {thinkingLevel}): status={plan.Status} actions={plan.Actions.Count} obs='{Truncate(plan.Observation, 120)}'");
-                LogMessage?.Invoke(TranscriptSource.Tool, $"[AUTO #{stepNum} · {planSw.ElapsedMilliseconds}ms] {plan.Observation}");
+                lastComplexity = plan.Complexity;
+                CaesarLogger.Info(
+                    $"Auto #{stepNum} ({planSw.ElapsedMilliseconds}ms, {thinkingLevel}, cx={plan.Complexity}): " +
+                    $"status={plan.Status} actions={plan.Actions.Count} obs='{Truncate(plan.Observation, 110)}' threat='{Truncate(plan.ThreatCheck, 90)}'");
+                LogMessage?.Invoke(TranscriptSource.Tool,
+                    $"[AUTO #{stepNum} · {thinkingLevel} · {planSw.ElapsedMilliseconds}ms] {plan.Observation}");
 
-                // 2) APPLY CALIBRATION / WATCH ROI / SELF-LEARNING LESSONS
+                // 2) APPLY CALIBRATION / WATCH ROI / MID-RUN SELF-LEARNING LESSONS
                 if (plan.CalibrateGrid is not null && plan.CalibrateGrid.Bounds.IsValid)
                 {
                     activeGrids[plan.CalibrateGrid.Name] = plan.CalibrateGrid;
                     primaryGrid = plan.CalibrateGrid;
                     watchRoi = plan.CalibrateGrid.Bounds;
-                    _memory.SaveGridCalibration(appKey, plan.CalibrateGrid);
+                    _memory.SaveGridCalibration(activeAppKey, plan.CalibrateGrid);
                     LogMessage?.Invoke(TranscriptSource.System,
                         $"[CALIBRATED] '{plan.CalibrateGrid.Name}' {plan.CalibrateGrid.Cols}x{plan.CalibrateGrid.Rows} " +
                         $"({plan.CalibrateGrid.Left:0},{plan.CalibrateGrid.Top:0})-({plan.CalibrateGrid.Right:0},{plan.CalibrateGrid.Bottom:0}) flipped={plan.CalibrateGrid.Flipped}");
@@ -231,7 +307,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
                 if (!string.IsNullOrWhiteSpace(plan.LessonLearned))
                 {
-                    _memory.RecordLesson(appKey, plan.LessonLearned, consecutiveFailures > 0 ? "correction" : "strategy");
+                    _memory.RecordLesson(activeAppKey, plan.LessonLearned, consecutiveFailures > 0 ? "correction" : "strategy");
                     LogMessage?.Invoke(TranscriptSource.System, $"[LEARNED] {plan.LessonLearned}");
                 }
 
@@ -243,8 +319,9 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 // 3) CHECK TERMINAL OR WAIT STATES
                 if (plan.Status == "completed")
                 {
+                    finalOutcome = $"Completed: {plan.Observation}";
                     StatusUpdated?.Invoke("Auto · Completed!");
-                    LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS] Completed: {plan.Observation}");
+                    LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS] {finalOutcome}");
                     if (string.IsNullOrWhiteSpace(plan.SpeechUpdate))
                         SpeechUpdateRequested?.Invoke("Task completed.");
                     break;
@@ -252,8 +329,9 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
                 if (plan.Status == "stuck")
                 {
+                    finalOutcome = $"Stuck: {plan.Observation}";
                     StatusUpdated?.Invoke("Auto · Needs your help");
-                    LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS] Stuck: {plan.Observation}");
+                    LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS] {finalOutcome}");
                     if (string.IsNullOrWhiteSpace(plan.SpeechUpdate))
                         SpeechUpdateRequested?.Invoke($"I'm stuck: {Truncate(plan.Observation, 80)}");
                     break;
@@ -261,34 +339,63 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
                 if (plan.Status == "waiting_for_change" && plan.Actions.Count == 0)
                 {
-                    consecutiveWaitHeartbeats++;
                     var roiToWatch = watchRoi ?? primaryGrid?.Bounds;
-                    StatusUpdated?.Invoke($"Auto #{stepNum} · Watching for move...");
+                    StatusUpdated?.Invoke($"Auto #{stepNum} · Watching (0-API)...");
 
+                    // 45s zero-API local watch cuts wasted heartbeat calls by ~75% while still waking in <250ms!
                     var (changed, diff) = await WaitForVisualChangeAsync(
                         roiToWatch,
                         baselineLuma: obs.RegionLuma,
                         changeThreshold: roiToWatch is not null ? 0.0014 : 0.0030,
-                        maxWaitMs: consecutiveWaitHeartbeats <= 2 ? 9000 : 12000,
+                        maxWaitMs: 45000,
                         ct);
 
                     if (changed)
                     {
-                        consecutiveWaitHeartbeats = 0;
-                        // Give opponent piece animation 180ms to finish settling cleanly
                         await Task.Delay(180, ct);
                         history.Add($"Step {stepNum}: Watched region -> CHANGE DETECTED (diff={diff:0.0000})! Opponent/screen updated.");
                     }
                     else
                     {
-                        history.Add($"Step {stepNum}: Watched region for timeout with no board pixel change; re-checking state.");
+                        history.Add($"Step {stepNum}: Watched 45s heartbeat with no ROI change; re-checking state.");
                     }
                     continue;
                 }
 
-                consecutiveWaitHeartbeats = 0;
+                // 4) PURE COMPUTATION FAST-PATH (`run_python` without UI mutation -> instant re-plan on same frame!)
+                if (plan.Actions.Count > 0 && plan.Actions.All(a => a.Type == "run_python"))
+                {
+                    if (!settings.EnablePythonSandbox)
+                    {
+                        history.Add($"Step {stepNum}: run_python disabled in Settings. Choose a direct desktop action instead.");
+                        reusableObs = obs;
+                        continue;
+                    }
 
-                // 4) ACT + CLOSED-LOOP VERIFICATION!
+                    consecutivePythonCalls++;
+                    if (consecutivePythonCalls > 2)
+                    {
+                        history.Add($"Step {stepNum}: Python step budget reached for this turn — now execute your desktop action!");
+                        reusableObs = obs;
+                        continue;
+                    }
+
+                    var pyAction = plan.Actions[0];
+                    StatusUpdated?.Invoke($"Auto #{stepNum} · Computing (Python)...");
+                    var pyRes = await _pythonSandbox.ExecuteAsync(pyAction.Code, timeoutMs: 6000, ct: ct);
+                    var pySummary = pyRes.Ok
+                        ? $"PYTHON_OK ({pyRes.ElapsedMs}ms): {pyRes.Output}"
+                        : $"PYTHON_ERR ({pyRes.ElapsedMs}ms): {pyRes.Error}";
+
+                    LogMessage?.Invoke(TranscriptSource.Tool, $"[PYTHON · {pyRes.ElapsedMs}ms] {Truncate(pyRes.Ok ? pyRes.Output : (pyRes.Error ?? "err"), 160)}");
+                    history.Add($"Step {stepNum} ({pyAction.Label}): {pySummary}");
+                    reusableObs = obs; // Reuse exact same frame so decision happens immediately!
+                    continue;
+                }
+
+                consecutivePythonCalls = 0;
+
+                // 5) ACT + SMART CLOSED-LOOP VERIFICATION (ROI vs Full-Screen!)
                 var mode = ModeProvider?.Invoke() ?? AgentMode.Drive;
                 if (mode is AgentMode.Guide or AgentMode.DryRun)
                 {
@@ -298,8 +405,10 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     continue;
                 }
 
-                var effectiveVerifyRoi = watchRoi ?? primaryGrid?.Bounds;
-                var beforeLuma = _screenCapture.CaptureRegionLuma(effectiveVerifyRoi);
+                var tightRoi = watchRoi ?? primaryGrid?.Bounds;
+                bool verifyInRoi = ShouldVerifyInsideRoi(plan.Actions, tightRoi);
+                var verifyRegion = verifyInRoi ? tightRoi : null;
+                var beforeLuma = _screenCapture.CaptureRegionLuma(verifyRegion);
 
                 var (execSummary, anyMutated, execFailed) = await ExecutePlannedActionsAsync(
                     plan.Actions, activeGrids, settings, stepNum, ct);
@@ -310,49 +419,46 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     continue;
                 }
 
-                // Wait for UI/browser paint, then VERIFY pixel change inside the ROI!
-                await Task.Delay(260, ct);
-                var afterLuma = _screenCapture.CaptureRegionLuma(effectiveVerifyRoi);
+                // Slightly longer paint grace (420ms) when clicking navigation buttons outside the board ROI.
+                await Task.Delay(verifyInRoi ? 260 : 420, ct);
+                var afterLuma = _screenCapture.CaptureRegionLuma(verifyRegion);
                 double actionDiff = ScreenCaptureService.ComputeLumaDiffRatio(beforeLuma, afterLuma, pixelDeltaThreshold: 12);
-                double verifyThreshold = effectiveVerifyRoi is not null ? 0.0010 : 0.0015;
+                double verifyThreshold = verifyInRoi ? 0.0010 : 0.0012;
                 bool verifiedChanged = !execFailed && actionDiff >= verifyThreshold;
 
                 if (!verifiedChanged)
                 {
                     consecutiveFailures++;
-                    _memory.RecordActionOutcome(appKey, verifiedChanged: false);
+                    _memory.RecordActionOutcome(activeAppKey, verifiedChanged: false);
                     StatusUpdated?.Invoke($"Auto #{stepNum} · Missed — self-correcting...");
-                    var failEntry = $"Step {stepNum}: Executed [{execSummary}] -> NO_VISUAL_CHANGE (diff={actionDiff:0.0000} < {verifyThreshold:0.0000})! " +
-                                    "Action failed, clicked wrong/empty square, move was illegal, or window wasn't focused. Inspect carefully and correct!";
+                    var scopeLabel = verifyInRoi ? "ROI" : "full-screen";
+                    var failEntry = $"Step {stepNum}: Executed [{execSummary}] -> NO_VISUAL_CHANGE ({scopeLabel} diff={actionDiff:0.0000})! " +
+                                    "Action failed, clicked wrong/empty square, move was illegal, or window wasn't focused. Diagnose and correct!";
                     history.Add(failEntry);
-                    LogMessage?.Invoke(TranscriptSource.System, $"[VERIFY FAIL] {execSummary} (diff={actionDiff:0.0000}) — retrying with deeper thinking.");
-                    CaesarLogger.Warn($"Auto #{stepNum} verification failed: {execSummary} diff={actionDiff:0.0000}");
-
-                    // Clear any accidental piece selection on board games before retrying if needed?
-                    // No — let the planner SEE the selected square highlight on the next frame so it knows exactly where its click landed!
+                    LogMessage?.Invoke(TranscriptSource.System, $"[VERIFY FAIL · {scopeLabel}] {execSummary} (diff={actionDiff:0.0000})");
+                    CaesarLogger.Warn($"Auto #{stepNum} verification failed ({scopeLabel}): {execSummary} diff={actionDiff:0.0000}");
                     continue;
                 }
 
                 // VERIFIED!
                 bool wasCorrection = consecutiveFailures > 0;
                 consecutiveFailures = 0;
-                _memory.RecordActionOutcome(appKey, verifiedChanged: true, wasRetryCorrection: wasCorrection);
+                verifiedMovesCount++;
+                _memory.RecordActionOutcome(activeAppKey, verifiedChanged: true, wasRetryCorrection: wasCorrection);
                 StatusUpdated?.Invoke($"Auto #{stepNum} · {Truncate(execSummary, 24)} ✓");
-                history.Add($"Step {stepNum}: Executed [{execSummary}] -> VERIFIED_CHANGE (diff={actionDiff:0.0000}).");
+                history.Add($"Step {stepNum} [obs: {Truncate(plan.Observation, 70)} | threat: {Truncate(plan.ThreatCheck, 70)}]: Executed [{execSummary}] -> VERIFIED (diff={actionDiff:0.0000}).");
                 CaesarLogger.Info($"Auto #{stepNum} VERIFIED: {execSummary} diff={actionDiff:0.0000}");
 
-                // If this was a turn-based move (e.g. our chess move), wait 300ms for animation to settle,
-                // then immediately enter 200ms local ROI watch so we wake up the INSTANT the opponent replies!
                 if (plan.WaitForChangeAfter)
                 {
                     await Task.Delay(300, ct);
-                    var postMoveBaseline = _screenCapture.CaptureRegionLuma(effectiveVerifyRoi);
+                    var postMoveBaseline = _screenCapture.CaptureRegionLuma(tightRoi);
                     StatusUpdated?.Invoke($"Auto #{stepNum} · Waiting for opponent...");
                     var (oppChanged, oppDiff) = await WaitForVisualChangeAsync(
-                        effectiveVerifyRoi,
+                        tightRoi,
                         postMoveBaseline,
-                        changeThreshold: effectiveVerifyRoi is not null ? 0.0014 : 0.0030,
-                        maxWaitMs: 10000,
+                        changeThreshold: tightRoi is not null ? 0.0014 : 0.0030,
+                        maxWaitMs: 45000,
                         ct);
 
                     if (oppChanged)
@@ -362,17 +468,18 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     }
                     else
                     {
-                        history.Add($"Post-step {stepNum} watch: 10s heartbeat check (no ROI change yet).");
+                        history.Add($"Post-step {stepNum} watch: 45s heartbeat check (no ROI change yet).");
                     }
                 }
             }
         }
         catch (OperationCanceledException)
         {
-            // Clean stop
+            finalOutcome = "Stopped by user";
         }
         catch (Exception ex)
         {
+            finalOutcome = $"Error: {ex.Message}";
             CaesarLogger.Error("AutonomousTaskRunner crashed", ex);
             LogMessage?.Invoke(TranscriptSource.System, $"[AUTONOMOUS ERROR] {ex.Message}");
             StatusUpdated?.Invoke("Auto · Error");
@@ -380,11 +487,56 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         finally
         {
             _safetyHooks.SetAgentDrivingState(false);
+
+            // Automatic Post-Task Self-Learning Reflection whenever a meaningful run (>= 4 steps) finishes!
+            if (history.Count >= 4 && !string.IsNullOrWhiteSpace(settings.EffectiveApiKey))
+            {
+                await RunPostTaskReflectionSafeAsync(settings, goal, activeAppKey, finalOutcome, history);
+            }
+
             if (_isRunning)
             {
                 _isRunning = false;
                 TaskStateChanged?.Invoke(false, string.Empty);
             }
+        }
+    }
+
+    private async Task RunPostTaskReflectionSafeAsync(
+        AppSettings settings,
+        string goal,
+        string appKey,
+        string finalOutcome,
+        IReadOnlyList<string> history)
+    {
+        try
+        {
+            StatusUpdated?.Invoke("Auto · Reflecting & learning...");
+            using var reflectCts = new CancellationTokenSource(TimeSpan.FromSeconds(14));
+            var existingMem = _memory.FormatRecallContext(appKey);
+            var reflection = await _planner.ReflectOnCompletedTaskAsync(
+                settings.EffectiveApiKey,
+                settings.PlannerModel,
+                goal,
+                appKey,
+                finalOutcome,
+                existingMem,
+                history,
+                reflectCts.Token);
+
+            if (reflection.Ok && reflection.Lessons.Count > 0)
+            {
+                foreach (var lesson in reflection.Lessons)
+                {
+                    _memory.RecordLesson(appKey, lesson, "reflection");
+                    LogMessage?.Invoke(TranscriptSource.System, $"[SELF-LEARNED · {appKey}] {lesson}");
+                }
+                CaesarLogger.Info($"Post-task reflection saved {reflection.Lessons.Count} lesson(s) for '{appKey}': {reflection.Summary}");
+            }
+        }
+        catch (Exception ex)
+        {
+            CaesarLogger.Warn($"Post-task reflection skipped: {ex.Message}");
         }
     }
 
@@ -430,13 +582,23 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
             var a = actions[i];
             switch (a.Type)
             {
+                case "run_python":
+                {
+                    if (!settings.EnablePythonSandbox)
+                    {
+                        log.Add("run_python:disabled");
+                        break;
+                    }
+                    var pyRes = await _pythonSandbox.ExecuteAsync(a.Code, timeoutMs: 6000, ct: ct);
+                    log.Add($"python({pyRes.ElapsedMs}ms):{(pyRes.Ok ? Truncate(pyRes.Output, 80) : pyRes.Error)}");
+                    break;
+                }
+
                 case "grid_click":
                 {
                     var gridName = string.IsNullOrWhiteSpace(a.Grid) ? grids.Keys.FirstOrDefault() ?? "grid" : a.Grid;
                     if (!grids.TryGetValue(gridName, out var grid))
-                    {
                         grid = grids.Values.FirstOrDefault();
-                    }
 
                     if (grid is null || !grid.TryResolveCellCenter(a.Cell, out double gx, out double gy))
                     {
@@ -585,7 +747,6 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 }
             }
 
-            // Crisp inter-action rhythm (85ms between pair clicks like from-square -> to-square)
             if (i + 1 < limit)
                 await Task.Delay(85, ct);
         }
@@ -628,14 +789,28 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         });
     }
 
-    private static (string Title, string ProcessName) GetActiveWindowDescriptor()
+    /// <summary>
+    /// Returns the active external window (ignoring Caesar's own floating bar so clicking
+    /// our own toolbar never pollutes episodic memory with a bogus 'caesar' app profile!).
+    /// </summary>
+    private (string Title, string ProcessName) GetActiveExternalWindowDescriptor()
     {
         var fg = Win32Api.GetForegroundWindow();
-        if (fg == IntPtr.Zero) return ("Desktop", "explorer");
-        var title = Win32Api.GetWindowTitle(fg);
-        Win32Api.GetWindowThreadProcessId(fg, out uint pid);
-        var proc = Win32Api.GetProcessNameSafe(pid);
-        return (title, proc);
+        if (fg != IntPtr.Zero)
+        {
+            Win32Api.GetWindowThreadProcessId(fg, out uint pid);
+            if (pid != (uint)Environment.ProcessId)
+            {
+                var title = Win32Api.GetWindowTitle(fg);
+                var proc = Win32Api.GetProcessNameSafe(pid);
+                if (!AgentMemoryService.IsIgnoredInternalAppKey(proc))
+                {
+                    _lastExternalTitle = string.IsNullOrWhiteSpace(title) ? proc : title;
+                    _lastExternalProc = string.IsNullOrWhiteSpace(proc) ? "desktop" : proc;
+                }
+            }
+        }
+        return (_lastExternalTitle, _lastExternalProc);
     }
 
     private static string Truncate(string s, int max) =>

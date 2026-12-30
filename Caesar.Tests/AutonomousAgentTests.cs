@@ -158,4 +158,93 @@ public sealed class AutonomousAgentTests
         Assert.Contains("stop_autonomous_task", names);
         Assert.Contains("remember_lesson", names);
     }
+
+    [Fact]
+    public async Task LocalPythonSandbox_BlocksUnsafeOpsAndRunsPureComputation()
+    {
+        Assert.False(LocalPythonSandbox.ValidateCodeSafety("import subprocess\nsubprocess.run(['dir'])").IsSafe);
+        Assert.False(LocalPythonSandbox.ValidateCodeSafety("import os\nos.remove('x.txt')").IsSafe);
+        Assert.False(LocalPythonSandbox.ValidateCodeSafety("import socket").IsSafe);
+        Assert.True(LocalPythonSandbox.ValidateCodeSafety("import math\nprint(math.factorial(6))").IsSafe);
+
+        var sandbox = new LocalPythonSandbox();
+        var res = await sandbox.ExecuteAsync("print(sum(range(1, 101)))");
+        Assert.True(res.Ok);
+        Assert.Equal("5050", res.Output);
+    }
+
+    [Fact]
+    public void AutonomousTaskRunner_ResolvesDynamicThinkingAndSmartRoiVerification()
+    {
+        Assert.Equal("LOW", AutonomousTaskRunner.ResolveThinkingLevel("Adaptive", "normal", 0, 3));
+        Assert.Equal("MEDIUM", AutonomousTaskRunner.ResolveThinkingLevel("Adaptive", "high", 0, 3));
+        Assert.Equal("MEDIUM", AutonomousTaskRunner.ResolveThinkingLevel("Adaptive", "normal", 0, 12));
+        Assert.Equal("MEDIUM", AutonomousTaskRunner.ResolveThinkingLevel("Adaptive", "normal", 1, 2));
+        Assert.Equal("HIGH", AutonomousTaskRunner.ResolveThinkingLevel("Adaptive", "normal", 2, 2));
+        Assert.Equal("MEDIUM", AutonomousTaskRunner.ResolveThinkingLevel("Deep", "normal", 0, 1));
+        Assert.Equal("HIGH", AutonomousTaskRunner.ResolveThinkingLevel("Deep", "high", 0, 1));
+
+        var boardRoi = new NormalizedRect(300, 160, 665, 815);
+        Assert.True(AutonomousTaskRunner.ShouldVerifyInsideRoi(
+            new[] { new PlannedAction { Type = "grid_click", Cell = "e7" }, new PlannedAction { Type = "grid_click", Cell = "e5" } },
+            boardRoi));
+        // Clicking 'NEW OPPONENT' at (814, 620) is OUTSIDE the board ROI -> must verify full-screen!
+        Assert.False(AutonomousTaskRunner.ShouldVerifyInsideRoi(
+            new[] { new PlannedAction { Type = "click", X = 814, Y = 620 } },
+            boardRoi));
+    }
+
+    [Fact]
+    public void AgentMemoryService_IgnoresCaesarOwnProfileAndPrunesLegacyEntries()
+    {
+        Assert.True(AgentMemoryService.IsIgnoredInternalAppKey("caesar"));
+        Assert.False(AgentMemoryService.IsIgnoredInternalAppKey("lichess.org"));
+
+        var tempFile = Path.Combine(Path.GetTempPath(), $"caesar_prune_{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(tempFile, """
+            {
+              "SchemaVersion": 1,
+              "Profiles": {
+                "caesar": { "AppKey": "caesar", "VerifiedActions": 5, "Lessons": [], "Grids": {} },
+                "lichess.org": { "AppKey": "lichess.org", "VerifiedActions": 20, "Lessons": [], "Grids": {} }
+              }
+            }
+            """);
+
+            var svc = new AgentMemoryService(tempFile);
+            Assert.Equal(1, svc.TotalProfileCount);
+            svc.RecordLesson("caesar", "Should be ignored");
+            Assert.Equal(1, svc.TotalProfileCount);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void AutonomousPlannerClient_ParsesPostTaskReflectionLessons()
+    {
+        var raw = """
+        {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  { "thought": true, "text": "Reviewing game..." },
+                  { "text": "{\"summary\":\"Lost on move 33 due to Qxg6+ mate-in-2.\",\"lessons\":[\"Defend g6/g7 batteries whenever opponent aligns Queen and Rook on the g-file.\",\"Check for mate-in-2 forcing checks before pushing wing pawns.\"]}" }
+                ]
+              }
+            }
+          ]
+        }
+        """;
+
+        var res = AutonomousPlannerClient.ParseReflectionResponse(raw);
+        Assert.True(res.Ok);
+        Assert.Equal(2, res.Lessons.Count);
+        Assert.Contains("mate-in-2", res.Summary);
+    }
 }

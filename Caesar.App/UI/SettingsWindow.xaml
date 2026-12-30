@@ -133,6 +133,23 @@
                             </StackPanel>
 
                             <StackPanel Grid.Column="2">
+                                <TextBlock Text="System-2 Reasoning Depth" Margin="0,0,0,6" />
+                                <ComboBox x:Name="PlannerThinkingBox">
+                                    <ComboBoxItem Content="Adaptive" />
+                                    <ComboBoxItem Content="Deep" />
+                                    <ComboBoxItem Content="Fast" />
+                                </ComboBox>
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
                                 <TextBlock Text="Live Thinking Level" Margin="0,0,0,6" />
                                 <ComboBox x:Name="ThinkingBox">
                                     <ComboBoxItem Content="MINIMAL" />
@@ -140,6 +157,12 @@
                                     <ComboBoxItem Content="MEDIUM" />
                                     <ComboBoxItem Content="HIGH" />
                                 </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
+                                <CheckBox x:Name="PythonSandboxCheck"
+                                          Content="Local Python math/logic sandbox"
+                                          Margin="0,0,0,6" />
                             </StackPanel>
                         </Grid>
 

@@ -34,6 +34,8 @@ public sealed class AutonomousPlan
     public bool ParseOk { get; set; }
     public string? Error { get; set; }
     public string Observation { get; set; } = string.Empty;
+    public string ThreatCheck { get; set; } = string.Empty;
+    public string Complexity { get; set; } = "normal"; // normal | high
     public string Status { get; set; } = "acting"; // acting | waiting_for_change | completed | stuck
     public bool WaitForChangeAfter { get; set; }
     public NormalizedRect? WatchRoi { get; set; }
@@ -43,6 +45,8 @@ public sealed class AutonomousPlan
     public string? LessonLearned { get; set; }
     public string? SpeechUpdate { get; set; }
 }
+
+public sealed record TaskReflectionResult(bool Ok, IReadOnlyList<string> Lessons, string Summary);
 
 /// <summary>
 /// System-2 Visual Reasoning & Planning Brain powered by gemini-4-hydrogen (or gemini-3.8-flash / gemini-4-neon).
@@ -170,7 +174,7 @@ public sealed class AutonomousPlannerClient : IDisposable
         var genConfig = new JsonObject
         {
             ["temperature"] = 0.1,
-            ["maxOutputTokens"] = 2048,
+            ["maxOutputTokens"] = normThinking == "LOW" ? 2048 : 4096,
             ["mediaResolution"] = "MEDIA_RESOLUTION_HIGH",
             ["responseMimeType"] = "application/json",
             ["thinkingConfig"] = new JsonObject
@@ -277,6 +281,8 @@ public sealed class AutonomousPlannerClient : IDisposable
             {
                 ParseOk = true,
                 Observation = GetStr(obj, "observation"),
+                ThreatCheck = GetStr(obj, "threat_check"),
+                Complexity = GetStr(obj, "complexity", "normal").ToLowerInvariant(),
                 Status = GetStr(obj, "status", "acting").ToLowerInvariant(),
                 WaitForChangeAfter = GetBool(obj, "wait_for_change_after", false),
                 ExpectedChange = GetStr(obj, "expected_change"),
@@ -378,13 +384,146 @@ public sealed class AutonomousPlannerClient : IDisposable
         }
     }
 
+    public static JsonObject BuildReflectionPayload(
+        string goal,
+        string appKey,
+        string finalOutcome,
+        string? existingMemory,
+        IReadOnlyList<string> stepHistory)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"APP / DOMAIN: {appKey}");
+        sb.AppendLine($"GOAL: {goal}");
+        sb.AppendLine($"FINAL OUTCOME: {finalOutcome}");
+        if (!string.IsNullOrWhiteSpace(existingMemory))
+        {
+            sb.AppendLine();
+            sb.AppendLine("EXISTING MEMORY (do NOT duplicate what is already known):");
+            sb.AppendLine(existingMemory);
+        }
+        sb.AppendLine();
+        sb.AppendLine("CHRONOLOGICAL RUN TRACE:");
+        foreach (var line in stepHistory.TakeLast(40))
+            sb.AppendLine($"- {line}");
+
+        sb.AppendLine();
+        sb.AppendLine("Audit this completed autonomous run and return STRICT JSON: {\"summary\": \"1-sentence outcome summary\", \"lessons\": [\"concise actionable lesson 1\", \"concise actionable lesson 2\"]}.");
+        sb.Append("Include 1 to 3 concrete, durable lessons that will make Caesar measurably smarter next time on this app (especially diagnosing any blunder, missed threat, UI quirk, or verification error).");
+
+        return new JsonObject
+        {
+            ["contents"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["parts"] = new JsonArray
+                    {
+                        new JsonObject { ["text"] = sb.ToString() }
+                    }
+                }
+            },
+            ["generationConfig"] = new JsonObject
+            {
+                ["temperature"] = 0.2,
+                ["maxOutputTokens"] = 1024,
+                ["responseMimeType"] = "application/json",
+                ["thinkingConfig"] = new JsonObject { ["thinkingLevel"] = "LOW" }
+            }
+        };
+    }
+
+    public async Task<TaskReflectionResult> ReflectOnCompletedTaskAsync(
+        string apiKey,
+        string plannerModel,
+        string goal,
+        string appKey,
+        string finalOutcome,
+        string? existingMemory,
+        IReadOnlyList<string> stepHistory,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var model = string.IsNullOrWhiteSpace(plannerModel) ? "gemini-4-hydrogen" : plannerModel.Trim();
+            var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey.Trim())}";
+            var payload = BuildReflectionPayload(goal, appKey, finalOutcome, existingMemory, stepHistory);
+
+            using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+            using var resp = await _http.PostAsync(url, content, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+                return new TaskReflectionResult(false, Array.Empty<string>(), $"Reflection HTTP {(int)resp.StatusCode}");
+
+            return ParseReflectionResponse(body);
+        }
+        catch (Exception ex)
+        {
+            return new TaskReflectionResult(false, Array.Empty<string>(), $"Reflection error: {ex.Message}");
+        }
+    }
+
+    public static TaskReflectionResult ParseReflectionResponse(string rawApiJson)
+    {
+        try
+        {
+            var root = JsonNode.Parse(rawApiJson);
+            var parts = root?["candidates"]?[0]?["content"]?["parts"]?.AsArray();
+            string? text = null;
+            if (parts is not null)
+            {
+                foreach (var p in parts)
+                {
+                    if (p?["thought"]?.GetValue<bool>() == true) continue;
+                    var candidate = p?["text"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(candidate))
+                        text = candidate;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(text))
+                return new TaskReflectionResult(false, Array.Empty<string>(), "Empty reflection.");
+
+            var trimmed = text.Trim();
+            if (trimmed.StartsWith("```", StringComparison.Ordinal))
+            {
+                int firstNl = trimmed.IndexOf('\n');
+                int lastFence = trimmed.LastIndexOf("```", StringComparison.Ordinal);
+                if (firstNl > 0 && lastFence > firstNl)
+                    trimmed = trimmed[(firstNl + 1)..lastFence].Trim();
+            }
+
+            var obj = JsonNode.Parse(trimmed)?.AsObject();
+            if (obj is null)
+                return new TaskReflectionResult(false, Array.Empty<string>(), "Invalid reflection JSON.");
+
+            var summary = GetStr(obj, "summary");
+            var lessons = new List<string>();
+            if (obj["lessons"] is JsonArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    var s = item?.GetValue<string>()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(s))
+                        lessons.Add(s);
+                }
+            }
+            return new TaskReflectionResult(true, lessons.Take(4).ToList(), summary);
+        }
+        catch (Exception ex)
+        {
+            return new TaskReflectionResult(false, Array.Empty<string>(), $"Reflection parse error: {ex.Message}");
+        }
+    }
+
     private const string PlannerSystemPrompt = """
 You are Caesar's System-2 Visual Reasoning & Autonomous Execution Brain.
-You control a Windows desktop through a closed-loop Observe -> Reason -> Act -> Verify -> Learn cycle.
+You control a Windows desktop through a closed-loop Observe -> Threat-Check -> Reason -> Act -> Verify -> Learn cycle.
 
 OUTPUT FORMAT (STRICT JSON ONLY — NO MARKDOWN):
 {
-  "observation": "Concise factual readout of the screen state (active turn, highlighted last move, errors, progress).",
+  "observation": "Concise factual readout of the screen state (active turn, highlighted last move, material/progress, errors).",
+  "threat_check": "MANDATORY pre-action safety/blunder audit: identify the opponent's/system's #1 threat (mate-in-1/2, aligned battery, pinned defender, hanging piece, destructive click, modal trap) and verify your planned action neutralizes it.",
+  "complexity": "normal" | "high",
   "status": "acting" | "waiting_for_change" | "completed" | "stuck",
   "wait_for_change_after": true | false,
   "watch_roi": { "left": 0..1000, "top": 0..1000, "right": 0..1000, "bottom": 0..1000 },
@@ -410,31 +549,26 @@ SUPPORTED ACTION TYPES:
 - `launch_app`: { "type": "launch_app", "target": "brave" }
 - `focus_window`: { "type": "focus_window", "target": "lichess" }
 - `blender_run_python`: { "type": "blender_run_python", "code": "import bpy...", "label": "..." }
+- `run_python`: { "type": "run_python", "code": "print(...)", "label": "Verify calculation/tactics" } — Runs fast (<300ms) local Python 3 computation in a safe sandbox (stdlib + numpy) and feeds stdout straight back to you on the same screenshot! Use this for complex math, geometry, puzzle/CSP solving, or verifying sharp tactical lines / mate-in-2 checks when accuracy really matters!
 
 CRITICAL INTELLIGENCE & SELF-VERIFICATION RULES:
-1. NEVER HALLUCINATE PROGRESS: Trust ONLY what you actually see in the current screenshot and the RECENT STEP HISTORY pixel-diff results. If the last step says `NO_VISUAL_CHANGE`, your previous click/move FAILED — diagnose why (misaligned grid, illegal move, piece already selected, wrong side, popup blocking, unfocused window) and fix it immediately!
-2. GRID CALIBRATION (FOR ANY BOARD / TABLE / GRID APP — CHESS, CHECKERS, MINESWEEPER, WORDLE, SHEETS):
-   - On the first step (or whenever no calibrated grid exists yet or the green overlay lines don't sit squarely on the real grid borders): measure the EXACT outer border of the 8x8 (or NxM) grid using the 0..1000 orange coordinate grid and output `calibrate_grid`.
-   - For chess: `flipped: false` if White pieces / rank 1 are at the BOTTOM (a1 bottom-left, h8 top-right); `flipped: true` if Black pieces / rank 8 are at the BOTTOM (h8 bottom-left, a1 top-right). Look at the tiny rank/file numbers on the board edges!
-   - When Image 2 (cropped green-overlaid grid) is provided: ALWAYS inspect whether the green grid lines sit right on the square edges! If shifted, output a refined `calibrate_grid` immediately.
-   - ALWAYS prefer two `grid_click` actions (`from` cell -> `to` cell) over `drag` on board games like Lichess/Chess.com — clicking source then destination is 100% deterministic and never drops pieces halfway!
-3. TURN-BASED GAMES (E.G. CHESS ON LICHESS / CHESS.COM):
-   - Determine YOUR side carefully (the side at the BOTTOM of the board, unless the user explicitly told you otherwise).
-   - Determine WHOSE TURN IT IS with 100% precision by checking ALL clues:
-     (a) Active/highlighted clock (on Lichess, the active player's clock has a green/highlighted background and ticks down; the bottom clock is YOUR clock!).
-     (b) Move list on the right (if White just played move N without a Black reply yet, it is Black's turn; if both White and Black played move N, it is White's turn!).
-     (c) Highlighted last-move squares on the board (if an opponent piece just landed on a highlighted square, it is YOUR turn!).
-   - NEVER claim "waiting for opponent" if the move list or bottom clock shows it is YOUR turn!
-   - Before choosing a chess move, double-check EVERY legality rule on the cropped board:
-     (1) Your piece is actually on the `from` square!
-     (2) The move follows the piece's legal movement and has no pieces blocking its path (except Knights)!
-     (3) Your King is NOT left in check (if your King is currently in check, you MUST resolve check via capture, block, or King move)!
-     (4) If a pawn reaches the last rank and a promotion picker appears, click the Queen icon on the next step!
-   - Set `watch_roi` tightly to the **board ONLY** (same bounds as `calibrate_grid`, EXCLUDING the ticking clocks!) so Caesar's 200ms local watcher ignores clock ticks and wakes up the INSTANT the opponent moves a piece!
-   - When you emit a legal move on your turn, set `"wait_for_change_after": true` so once Caesar verifies your move changed the board, it immediately watches for the opponent's reply without wasting an extra API call.
-   - If the game has ended (Checkmate, Stalemate, Draw, Resignation, Time out, Victory/Defeat banner), set `"status": "completed"`, give a concise `"speech_update"` announcing the result, and stop!
-4. SELF-LEARNING:
-   - Whenever you recover from a `NO_VISUAL_CHANGE` error or discover an important UI behavior (e.g. "Click source then destination square on Lichess", "Promotion popup appears vertically from promotion square"), include a short, reusable `"lesson_learned"` so Caesar remembers it permanently!
+1. NEVER HALLUCINATE PROGRESS: Trust ONLY what you actually see in the current screenshot and the RECENT STEP HISTORY pixel-diff results. If the last step says `NO_VISUAL_CHANGE`, your previous action FAILED — diagnose why and fix it immediately!
+2. MANDATORY BLUNDER & THREAT AUDIT (`threat_check`):
+   - BEFORE committing any action in a tactical game, puzzle, or critical workflow, explicitly check:
+     (a) What is the opponent's immediate forcing threat (check, mate-in-1, mate-in-2, Queen+Rook battery on my King, pinned piece, fork, or hanging piece)?
+     (b) After my candidate move, can the opponent capture my piece, give check, or deliver mate in 1 or 2 moves?
+     (c) If the position is sharp (exposed King, heavy pieces aimed at King, tactical sacrifice, endgame promotion race), set `"complexity": "high"` so Caesar automatically uses deeper thinking! You may also emit a single `run_python` action (pure Python 3) to verify a sharp tactical/combinatorial calculation before clicking!
+3. GRID CALIBRATION (FOR ANY BOARD / TABLE / GRID APP — CHESS, CHECKERS, MINESWEEPER, WORDLE, SHEETS):
+   - Measure the EXACT outer border of the playable grid using the 0..1000 orange coordinate grid and output `calibrate_grid`.
+   - For chess: `flipped: false` if White pieces / rank 1 are at the BOTTOM (`a1` bottom-left, `h8` top-right); `flipped: true` if Black pieces / rank 8 are at the BOTTOM (`h8` bottom-left, `a1` top-right).
+   - ALWAYS prefer two `grid_click` actions (`from` -> `to`) over `drag` on board games.
+4. TURN-BASED GAMES & CLEAN COMPLETION:
+   - Check ALL turn clues: active/highlighted clock (bottom clock = YOUR clock), move list on the right, and highlighted last-move squares.
+   - Set `watch_roi` tightly to the **board ONLY** (EXCLUDING ticking clocks!) so Caesar's 200ms local watcher ignores clock ticks and wakes up the instant the opponent moves.
+   - When you emit a legal move on your turn, set `"wait_for_change_after": true`.
+   - **STRICT COMPLETION RULE:** Once a game clearly ends (Checkmate, Stalemate, Draw, Resignation, Time out, Victory/Defeat banner), set `"status": "completed"`, announce the result in `"speech_update"`, and STOP! Do **NOT** click `REMATCH` or `NEW OPPONENT` unless the user's goal explicitly asked to play multiple games or specifically asked to start a new game from an already-ended screen!
+5. SELF-LEARNING:
+   - Whenever you recover from a mistake or discover an important app/UI behavior, include a concise `"lesson_learned"` so Caesar remembers it permanently!
 """;
 
     private static string GetStr(JsonObject obj, string key, string fallback = "") =>

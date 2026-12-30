@@ -16,6 +16,8 @@ public sealed class AppSettings
     public string LiveModel { get; set; } = "gemini-live-1";
     public string VisionModel { get; set; } = "gemini-3.5-flash-lite";
     public string PlannerModel { get; set; } = "gemini-4-hydrogen";
+    public string PlannerThinkingProfile { get; set; } = "Adaptive"; // Fast | Adaptive | Deep
+    public bool EnablePythonSandbox { get; set; } = true;
     public string VoiceName { get; set; } = "Charon";
     public string ThinkingLevel { get; set; } = "MINIMAL";
     public string VadSpeedProfile { get; set; } = "Snappy";
@@ -76,6 +78,8 @@ public sealed class AppSettings
                 {
                     if (string.IsNullOrWhiteSpace(loaded.PlannerModel))
                         loaded.PlannerModel = "gemini-4-hydrogen";
+                    if (string.IsNullOrWhiteSpace(loaded.PlannerThinkingProfile))
+                        loaded.PlannerThinkingProfile = "Adaptive";
                     return loaded;
                 }
             }
