@@ -2,14 +2,22 @@ using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
+using Caesar.App.Native;
 
 namespace Caesar.App.Agent;
 
-public sealed record BlenderBridgeResponse(bool Ok, string Output, string? Error, string? SceneSummary);
+public sealed record BlenderBridgeResponse(
+    bool Ok,
+    string Output,
+    string? Error,
+    string? SceneSummary,
+    int? BlenderPid = null,
+    string? BlendFile = null);
 
 /// <summary>
 /// Local TCP JSON-RPC client for the Caesar Blender Live Bridge add-on (default 127.0.0.1:9876).
-/// Allows real-time 3D modeling, modifiers, materials, and lighting directly inside an open Blender viewport.
+/// Allows real-time 3D modeling, modifiers, materials, and lighting directly inside an open Blender viewport,
+/// with persistent timer support and multi-instance PID verification.
 /// </summary>
 public sealed class BlenderBridgeClient
 {
@@ -33,7 +41,21 @@ public sealed class BlenderBridgeClient
             string output = obj["output"]?.GetValue<string>() ?? string.Empty;
             string? error = obj["error"]?.GetValue<string>();
             string? scene = obj["scene"]?.GetValue<string>();
-            return new BlenderBridgeResponse(ok, output, error, scene);
+
+            int? pid = null;
+            var pidNode = obj["pid"];
+            if (pidNode is not null)
+            {
+                try { pid = pidNode.GetValue<int>(); }
+                catch
+                {
+                    if (int.TryParse(pidNode.ToString(), out int parsedPid))
+                        pid = parsedPid;
+                }
+            }
+
+            string? blendFile = obj["blend_file"]?.GetValue<string>();
+            return new BlenderBridgeResponse(ok, output, error, scene, pid, blendFile);
         }
         catch (Exception ex)
         {
@@ -43,9 +65,15 @@ public sealed class BlenderBridgeClient
 
     public async Task<bool> PingAsync(string host, int port, CancellationToken ct = default)
     {
-        var res = await SendRequestAsync(host, port, "ping", null, TimeSpan.FromSeconds(2), ct);
+        var res = await PingDetailedAsync(host, port, ct);
         return res.Ok;
     }
+
+    public Task<BlenderBridgeResponse> PingDetailedAsync(string host, int port, CancellationToken ct = default) =>
+        SendRequestAsync(host, port, "ping", null, TimeSpan.FromSeconds(2), ct);
+
+    public Task<BlenderBridgeResponse> GetSceneInfoAsync(string host, int port, CancellationToken ct = default) =>
+        SendRequestAsync(host, port, "scene_info", null, TimeSpan.FromSeconds(4), ct);
 
     public Task<BlenderBridgeResponse> ExecutePythonAsync(
         string host,
@@ -53,6 +81,68 @@ public sealed class BlenderBridgeClient
         string pythonCode,
         CancellationToken ct = default) =>
         SendRequestAsync(host, port, "exec", pythonCode, TimeSpan.FromSeconds(15), ct);
+
+    /// <summary>
+    /// Detects if a different Blender process is currently in the foreground than the one hosting
+    /// the TCP bridge, and brings the bridge-connected Blender window to the foreground so visual
+    /// verification and user observation always target the exact scene being modified.
+    /// </summary>
+    public static (bool WasMismatched, bool FocusedBridgeWindow, string Note) EnsureConnectedBlenderFocused(int? bridgePid)
+    {
+        if (bridgePid is null || bridgePid <= 0)
+            return (false, false, string.Empty);
+
+        try
+        {
+            var fgHwnd = Win32Api.GetForegroundWindow();
+            uint fgPid = 0;
+            if (fgHwnd != IntPtr.Zero)
+                Win32Api.GetWindowThreadProcessId(fgHwnd, out fgPid);
+
+            if (fgPid == (uint)bridgePid.Value)
+                return (false, false, string.Empty);
+
+            var fgProc = fgPid != 0 ? Win32Api.GetProcessNameSafe(fgPid) : string.Empty;
+            bool fgWasOtherBlender = fgProc.Contains("blender", StringComparison.OrdinalIgnoreCase);
+
+            IntPtr targetHwnd = FindMainWindowForPid((uint)bridgePid.Value);
+            if (targetHwnd != IntPtr.Zero)
+            {
+                bool focused = Win32Api.ForceForegroundWindow(targetHwnd);
+                var note = fgWasOtherBlender
+                    ? $"Multiple Blender windows detected (foreground PID {fgPid} != bridge PID {bridgePid}); switched focus to connected Blender PID {bridgePid}."
+                    : $"Focused connected Blender window (PID {bridgePid}).";
+                return (fgWasOtherBlender, focused, note);
+            }
+
+            if (fgWasOtherBlender)
+            {
+                return (
+                    true,
+                    false,
+                    $"WARNING: Bridge is connected to background Blender PID {bridgePid}, NOT foreground Blender PID {fgPid}. Close the extra Blender window so port 9876 targets the active window.");
+            }
+        }
+        catch { }
+
+        return (false, false, string.Empty);
+    }
+
+    private static IntPtr FindMainWindowForPid(uint targetPid)
+    {
+        IntPtr found = IntPtr.Zero;
+        Win32Api.EnumWindows((hWnd, _) =>
+        {
+            if (!Win32Api.IsWindowVisible(hWnd)) return true;
+            Win32Api.GetWindowThreadProcessId(hWnd, out uint pid);
+            if (pid != targetPid) return true;
+            var title = Win32Api.GetWindowTitle(hWnd);
+            if (string.IsNullOrWhiteSpace(title)) return true;
+            found = hWnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
 
     private static async Task<BlenderBridgeResponse> SendRequestAsync(
         string host,
@@ -131,6 +221,6 @@ public sealed class BlenderBridgeClient
         if (installed == 0)
             return (0, "No Blender version folders found under AppData\\Roaming\\Blender Foundation\\Blender.");
 
-        return (installed, $"Installed Caesar Live Bridge for Blender {string.Join(", ", targets)}. Enable it in Edit > Preferences > Add-ons > 'Caesar Live Bridge'.");
+        return (installed, $"Installed Caesar Live Bridge v1.1 for Blender {string.Join(", ", targets)}. Enable it in Edit > Preferences > Add-ons > 'Caesar Live Bridge'.");
     }
 }

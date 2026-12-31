@@ -46,6 +46,9 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
     private volatile AgentMode _mode;
     private volatile SessionState _state = SessionState.Disconnected;
     private volatile bool _isScreenSharing = true;
+    private volatile bool _voiceOutputEnabled;
+    private readonly StringBuilder _pendingModelCaption = new();
+    private bool _isNewModelCaptionTurn = true;
     private DateTime _lastOutgoingActivityUtc = DateTime.UtcNow;
     private DateTime _burstVisionUntilUtc = DateTime.MinValue;
 
@@ -54,6 +57,9 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
         "list_windows",
         "inspect_ui_tree",
         "locate_target_precise",
+        "point_to_element",
+        "draw_annotation",
+        "clear_annotations",
         "draw_hint",
         "start_autonomous_task",
         "steer_autonomous_task",
@@ -68,6 +74,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
     public AgentMode Mode => _mode;
     public bool IsMicMuted => _audio.IsMicMuted;
     public bool IsScreenSharing => _isScreenSharing;
+    public bool VoiceOutputEnabled => _voiceOutputEnabled;
 
     /// <summary>UI hook to prompt the user when SafetyGate requires confirmation.</summary>
     public Func<string, string, bool, Task<bool>>? ConfirmationHandler { get; set; }
@@ -82,12 +89,18 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
     public event Action<TranscriptEntry>? TranscriptAdded;
     public event Action<OverlayAnnotation>? OverlayAnnotationRequested;
     public event Action? OverlayClearRequested;
+    public event Action<string, bool, string>? ModelCaptionChunkReceived;
+    public event Action<string>? UserCaptionReceived;
+    public event Action<string, string, string?>? DirectCaptionRequested;
+    public event Action? CaptionClearRequested;
+    public event Action<AppSettings>? SettingsApplied;
     public event Action<float>? MicLevelChanged;
 
     public DesktopAgentOrchestrator(AppSettings settings)
     {
         Settings = settings;
         _mode = settings.DefaultMode;
+        _voiceOutputEnabled = settings.VoiceOutputEnabled;
         _audio.MuteWhileAiSpeaks = settings.MuteMicWhileAiSpeaks;
         _safetyHooks.PauseOnMouseMove = settings.PauseOnMouseMove;
         _safetyHooks.EmergencyStopTriggered += OnEmergencyStopTriggered;
@@ -111,7 +124,9 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
         _autonomousRunner.OverlayAnnotationRequested += ann => OverlayAnnotationRequested?.Invoke(ann);
         _autonomousRunner.SpeechUpdateRequested += speech =>
         {
-            if (_live.IsConnected && !string.IsNullOrWhiteSpace(speech))
+            if (string.IsNullOrWhiteSpace(speech)) return;
+            DirectCaptionRequested?.Invoke(speech, "CAESAR · AUTO", null);
+            if (_live.IsConnected && _voiceOutputEnabled)
             {
                 _ = _live.SendTextAsync($"[AUTONOMOUS UPDATE — speak this briefly in 1 short sentence]: {speech}");
             }
@@ -122,26 +137,73 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
 
         _live.Connected += () =>
         {
-            CaesarLogger.Info($"Live session connected ({Settings.LiveModel}).");
-            SetState(SessionState.Live, $"Connected ({Settings.LiveModel})");
+            CaesarLogger.Info($"Live session connected ({Settings.LiveModel}, voiceOut={_voiceOutputEnabled}).");
+            SetState(SessionState.Live, _voiceOutputEnabled ? "Live · Voice + Captions" : "Live · Captions");
         };
         _live.Disconnected += reason =>
         {
             CaesarLogger.Warn($"Live session disconnected: {reason}");
+            FlushPendingModelCaptionToTranscript();
             if (_state != SessionState.Disconnected)
                 SetState(SessionState.Disconnected, reason);
         };
-        _live.AudioOutputReceived += pcm => _audio.EnqueueOutputPcm24k(pcm);
+        _live.AudioOutputReceived += pcm =>
+        {
+            if (_voiceOutputEnabled)
+                _audio.EnqueueOutputPcm24k(pcm);
+        };
         _live.ModelInterrupted += () =>
         {
             _audio.FlushPlayback();
+            FlushPendingModelCaptionToTranscript();
+            _isNewModelCaptionTurn = true;
             AddTranscript(TranscriptSource.System, "Interrupted — listening.");
         };
-        _live.TurnCompleted += () => _audio.ResetTurnAudioState();
-        _live.UserTranscriptReceived += text => AddTranscript(TranscriptSource.User, text);
-        _live.ModelTranscriptReceived += text => AddTranscript(TranscriptSource.Agent, text);
+        _live.TurnCompleted += () =>
+        {
+            _audio.ResetTurnAudioState();
+            FlushPendingModelCaptionToTranscript();
+            _isNewModelCaptionTurn = true;
+        };
+        _live.UserTranscriptReceived += text =>
+        {
+            AddTranscript(TranscriptSource.User, text);
+            UserCaptionReceived?.Invoke(text);
+        };
+        _live.ModelTranscriptReceived += text =>
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            bool isNew = _isNewModelCaptionTurn;
+            _isNewModelCaptionTurn = false;
+            lock (_pendingModelCaption)
+            {
+                if (_pendingModelCaption.Length > 0
+                    && !char.IsWhiteSpace(_pendingModelCaption[^1])
+                    && !char.IsWhiteSpace(text[0])
+                    && _pendingModelCaption[^1] is '.' or '!' or '?' or ',' or ':' or ';')
+                {
+                    _pendingModelCaption.Append(' ');
+                }
+                _pendingModelCaption.Append(text);
+            }
+            string role = _mode == AgentMode.Guide ? "CAESAR · GUIDE" : "CAESAR";
+            ModelCaptionChunkReceived?.Invoke(text, isNew, role);
+        };
         _live.DiagnosticMessage += msg => AddTranscript(TranscriptSource.System, msg);
         _live.FunctionCallsReceived += calls => _ = HandleFunctionCallsAsync(calls);
+    }
+
+    private void FlushPendingModelCaptionToTranscript()
+    {
+        string merged;
+        lock (_pendingModelCaption)
+        {
+            if (_pendingModelCaption.Length == 0) return;
+            merged = _pendingModelCaption.ToString().Trim();
+            _pendingModelCaption.Clear();
+        }
+        if (!string.IsNullOrWhiteSpace(merged))
+            AddTranscript(TranscriptSource.Agent, merged);
     }
 
     public void StartSafetyHooks() => _safetyHooks.Start();
@@ -149,9 +211,34 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
     public void ApplySettings(AppSettings updated)
     {
         Settings = updated;
+        _voiceOutputEnabled = updated.VoiceOutputEnabled;
+        if (!_voiceOutputEnabled)
+            _audio.FlushPlayback();
         _audio.MuteWhileAiSpeaks = updated.MuteMicWhileAiSpeaks;
         _safetyHooks.PauseOnMouseMove = updated.PauseOnMouseMove;
         updated.Save();
+        SettingsApplied?.Invoke(updated);
+    }
+
+    public void ToggleVoiceOutput() => SetVoiceOutputEnabled(!_voiceOutputEnabled);
+
+    public void SetVoiceOutputEnabled(bool enabled)
+    {
+        _voiceOutputEnabled = enabled;
+        Settings.VoiceOutputEnabled = enabled;
+        if (!enabled)
+            _audio.FlushPlayback();
+        Settings.Save();
+        SettingsApplied?.Invoke(Settings);
+        AddTranscript(TranscriptSource.System, enabled ? "Voice output enabled (Voice + Captions)." : "Silent mode active (On-screen Captions only).");
+        if (_state == SessionState.Live)
+            StateChanged?.Invoke(SessionState.Live, enabled ? "Live · Voice + Captions" : "Live · Captions");
+    }
+
+    public void ClearOverlayInk()
+    {
+        OverlayClearRequested?.Invoke();
+        CaptionClearRequested?.Invoke();
     }
 
     public void SetMode(AgentMode mode)
@@ -208,7 +295,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                         Settings.LiveModel,
                         Settings.VoiceName,
                         Settings.ThinkingLevel,
-                        BuildSystemInstruction(_mode),
+                        BuildSystemInstruction(_mode, _voiceOutputEnabled),
                         silenceDurationMs: Settings.EffectiveSilenceDurationMs,
                         ct: ct);
                     lastConnectErr = null;
@@ -274,6 +361,9 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
         }
 
         OverlayClearRequested?.Invoke();
+        CaptionClearRequested?.Invoke();
+        FlushPendingModelCaptionToTranscript();
+        _isNewModelCaptionTurn = true;
         if (!preserveErrorState)
             SetState(SessionState.Disconnected, "Disconnected");
     }
@@ -861,22 +951,215 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                     return new JsonObject { ["ok"] = true, ["message"] = $"Pressed hotkey: {string.Join("+", keys)}." };
                 }
 
+                case "point_to_element":
+                {
+                    var targetDesc = GetStr(call.Args, "target");
+                    var label = GetStr(call.Args, "label");
+                    var style = GetStr(call.Args, "style", "arrow").ToLowerInvariant();
+                    int? stepNum = call.Args["step_number"] is not null
+                        ? Math.Clamp((int)Math.Round(GetDouble(call.Args, "step_number", 1)), 1, 99)
+                        : null;
+                    double dur = Math.Clamp(GetDouble(call.Args, "duration_seconds", 10), 2, 45);
+
+                    ActionStatusChanged?.Invoke($"Pointing to \"{TruncateShort(targetDesc, 22)}\"...");
+                    double tx, ty;
+                    string method;
+                    string resolvedName = targetDesc;
+
+                    var (uiaHit, compactUia) = _uia.FindBestElementAndContext(IntPtr.Zero, targetDesc, timeoutMs: 55);
+                    if (uiaHit is not null)
+                    {
+                        tx = uiaHit.CenterNormX;
+                        ty = uiaHit.CenterNormY;
+                        method = "uia";
+                        if (!string.IsNullOrWhiteSpace(uiaHit.Name))
+                            resolvedName = uiaHit.Name;
+                    }
+                    else
+                    {
+                        var frame = _screenCapture.CaptureOrReuseGridFrame(maxWidth: 1152, jpegQuality: 78);
+                        var ground = await _visionGrounder.LocateTargetAsync(
+                            Settings.EffectiveApiKey,
+                            Settings.VisionModel,
+                            frame.JpegBytes,
+                            targetDesc,
+                            string.IsNullOrWhiteSpace(compactUia) ? null : compactUia,
+                            ct);
+                        if (!ground.Found)
+                        {
+                            ActionStatusChanged?.Invoke($"Could not spot \"{TruncateShort(targetDesc, 18)}\"");
+                            return new JsonObject
+                            {
+                                ["ok"] = false,
+                                ["found"] = false,
+                                ["elapsed_ms"] = toolSw.ElapsedMilliseconds,
+                                ["message"] = $"Could not locate '{targetDesc}' on screen: {ground.Reasoning}"
+                            };
+                        }
+                        tx = ground.X;
+                        ty = ground.Y;
+                        method = "vision";
+                    }
+
+                    var finalLabel = string.IsNullOrWhiteSpace(label) ? TruncateShort(resolvedName, 36) : label;
+                    var accent = Settings.OverlayAccentHex;
+                    var expires = DateTime.UtcNow.AddSeconds(dur);
+                    var (tailX, tailY) = OverlayGeometry.ComputePointerTail(tx, ty);
+
+                    if (style == "box")
+                    {
+                        OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
+                        {
+                            Shape = AnnotationShape.Box,
+                            X = tx,
+                            Y = ty,
+                            WidthOrEndX = 76,
+                            HeightOrEndY = 44,
+                            StepNumber = stepNum,
+                            Label = finalLabel,
+                            AccentHex = accent,
+                            ExpiresAtUtc = expires
+                        });
+                    }
+                    else if (style == "circle")
+                    {
+                        OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
+                        {
+                            Shape = AnnotationShape.Circle,
+                            X = tx,
+                            Y = ty,
+                            WidthOrEndX = 48,
+                            HeightOrEndY = 48,
+                            StepNumber = stepNum,
+                            Label = finalLabel,
+                            AccentHex = accent,
+                            ExpiresAtUtc = expires
+                        });
+                    }
+                    else if (style == "platter")
+                    {
+                        OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
+                        {
+                            Shape = AnnotationShape.Platter,
+                            X = tailX,
+                            Y = tailY,
+                            WidthOrEndX = tx,
+                            HeightOrEndY = ty,
+                            Title = TruncateShort(resolvedName, 32),
+                            Label = finalLabel,
+                            AccentHex = accent,
+                            ExpiresAtUtc = expires
+                        });
+                    }
+                    else
+                    {
+                        OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
+                        {
+                            Shape = AnnotationShape.Arrow,
+                            X = tailX,
+                            Y = tailY,
+                            WidthOrEndX = tx,
+                            HeightOrEndY = ty,
+                            StepNumber = stepNum,
+                            Label = finalLabel,
+                            AccentHex = accent,
+                            StrokeWidth = 3.2,
+                            ExpiresAtUtc = expires
+                        });
+                    }
+
+                    ActionStatusChanged?.Invoke($"Pointed ({method}) · {toolSw.ElapsedMilliseconds}ms");
+                    return new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["found"] = true,
+                        ["method"] = method,
+                        ["x"] = tx,
+                        ["y"] = ty,
+                        ["style"] = style,
+                        ["elapsed_ms"] = toolSw.ElapsedMilliseconds,
+                        ["message"] = $"Drew {style} pointer directly to '{resolvedName}' at ({tx:0},{ty:0})."
+                    };
+                }
+
+                case "draw_annotation":
+                {
+                    var shapeStr = GetStr(call.Args, "shape", "arrow").ToLowerInvariant();
+                    var (shape, isMarker) = ParseAnnotationShape(shapeStr);
+                    double x = GetDouble(call.Args, "x");
+                    double y = GetDouble(call.Args, "y");
+                    double endX = GetDouble(call.Args, "end_x", GetDouble(call.Args, "width_or_end_x", 48));
+                    double endY = GetDouble(call.Args, "end_y", GetDouble(call.Args, "height_or_end_y", 48));
+                    string title = GetStr(call.Args, "title");
+                    string label = GetStr(call.Args, "label");
+                    int? stepNum = call.Args["step_number"] is not null
+                        ? Math.Clamp((int)Math.Round(GetDouble(call.Args, "step_number", 1)), 1, 99)
+                        : null;
+                    bool straight = GetBool(call.Args, "straight", false);
+                    bool keep = GetBool(call.Args, "keep", false);
+                    double dur = Math.Clamp(GetDouble(call.Args, "duration_seconds", 9), 1, 45);
+                    string accent = ResolveOverlayColorHex(GetStr(call.Args, "color"), Settings.OverlayAccentHex);
+
+                    List<NormalizedPoint>? pts = null;
+                    if (call.Args["points"] is JsonArray ptsArr && ptsArr.Count >= 2)
+                    {
+                        pts = new List<NormalizedPoint>(ptsArr.Count);
+                        foreach (var item in ptsArr)
+                        {
+                            if (item is JsonArray pair && pair.Count >= 2)
+                            {
+                                double px = pair[0]?.GetValue<double>() ?? 0;
+                                double py = pair[1]?.GetValue<double>() ?? 0;
+                                pts.Add(new NormalizedPoint(px, py));
+                            }
+                        }
+                    }
+
+                    if (shape == AnnotationShape.Arrow && double.Hypot(endX - x, endY - y) < 12)
+                    {
+                        var (tailX, tailY) = OverlayGeometry.ComputePointerTail(x, y);
+                        endX = x;
+                        endY = y;
+                        x = tailX;
+                        y = tailY;
+                    }
+
+                    OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
+                    {
+                        Shape = shape,
+                        X = x,
+                        Y = y,
+                        WidthOrEndX = endX,
+                        HeightOrEndY = endY,
+                        Points = pts,
+                        Title = title,
+                        Label = label,
+                        StepNumber = stepNum,
+                        StraightArrow = straight,
+                        IsMarker = isMarker,
+                        KeepPersistent = keep,
+                        AccentHex = accent,
+                        ExpiresAtUtc = DateTime.UtcNow.AddSeconds(dur)
+                    });
+                    return new JsonObject { ["ok"] = true, ["message"] = $"Drew {shape} annotation on screen." };
+                }
+
+                case "clear_annotations":
+                {
+                    OverlayClearRequested?.Invoke();
+                    return new JsonObject { ["ok"] = true, ["message"] = "Cleared all on-screen annotations." };
+                }
+
                 case "draw_hint":
                 {
                     var shapeStr = GetStr(call.Args, "shape", "circle").ToLowerInvariant();
-                    var shape = shapeStr switch
-                    {
-                        "box" => AnnotationShape.Box,
-                        "arrow" => AnnotationShape.Arrow,
-                        "label" => AnnotationShape.Label,
-                        _ => AnnotationShape.Circle
-                    };
+                    var (shape, isMarker) = ParseAnnotationShape(shapeStr);
                     double x = GetDouble(call.Args, "x");
                     double y = GetDouble(call.Args, "y");
                     double w = GetDouble(call.Args, "width_or_end_x", 44);
                     double h = GetDouble(call.Args, "height_or_end_y", 44);
                     string label = GetStr(call.Args, "label");
-                    double dur = Math.Clamp(GetDouble(call.Args, "duration_seconds", 6), 1, 30);
+                    double dur = Math.Clamp(GetDouble(call.Args, "duration_seconds", 8), 1, 45);
 
                     OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
                     {
@@ -886,7 +1169,8 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                         WidthOrEndX = w,
                         HeightOrEndY = h,
                         Label = label,
-                        AccentHex = "#D97706",
+                        IsMarker = isMarker,
+                        AccentHex = Settings.OverlayAccentHex,
                         ExpiresAtUtc = DateTime.UtcNow.AddSeconds(dur)
                     });
                     return new JsonObject { ["ok"] = true, ["message"] = $"Displayed {shape} hint at ({x:0},{y:0})." };
@@ -917,13 +1201,24 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                         Settings.BlenderBridgePort,
                         code,
                         ct);
-                    return new JsonObject
+                    var (mismatched, focusedBridge, pidNote) =
+                        BlenderBridgeClient.EnsureConnectedBlenderFocused(resp.BlenderPid);
+                    if (focusedBridge)
+                        await Task.Delay(160, ct);
+
+                    var result = new JsonObject
                     {
                         ["ok"] = resp.Ok,
                         ["output"] = resp.Output,
                         ["error"] = resp.Error ?? string.Empty,
-                        ["scene"] = resp.SceneSummary ?? string.Empty
+                        ["scene"] = resp.SceneSummary ?? string.Empty,
+                        ["blender_pid"] = resp.BlenderPid ?? 0
                     };
+                    if (!string.IsNullOrWhiteSpace(pidNote))
+                        result["window_note"] = pidNote;
+                    if (mismatched && !focusedBridge)
+                        result["warning"] = pidNote;
+                    return result;
                 }
 
                 case "start_autonomous_task":
@@ -984,17 +1279,21 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
 
     private void EmitPreviewAnnotationForTool(LiveFunctionCall call, string accentHex, double seconds)
     {
+        var accent = string.IsNullOrWhiteSpace(accentHex) ? Settings.OverlayAccentHex : accentHex;
         if (call.Name is "click" or "scroll")
         {
+            double tx = GetDouble(call.Args, "x", 500);
+            double ty = GetDouble(call.Args, "y", 500);
+            var (tailX, tailY) = OverlayGeometry.ComputePointerTail(tx, ty);
             OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
             {
-                Shape = AnnotationShape.Circle,
-                X = GetDouble(call.Args, "x", 500),
-                Y = GetDouble(call.Args, "y", 500),
-                WidthOrEndX = 40,
-                HeightOrEndY = 40,
+                Shape = AnnotationShape.Arrow,
+                X = tailX,
+                Y = tailY,
+                WidthOrEndX = tx,
+                HeightOrEndY = ty,
                 Label = GetStr(call.Args, "label", call.Name),
-                AccentHex = accentHex,
+                AccentHex = accent,
                 ExpiresAtUtc = DateTime.UtcNow.AddSeconds(seconds)
             });
         }
@@ -1008,7 +1307,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                 WidthOrEndX = GetDouble(call.Args, "end_x"),
                 HeightOrEndY = GetDouble(call.Args, "end_y"),
                 Label = GetStr(call.Args, "label", "Drag"),
-                AccentHex = accentHex,
+                AccentHex = accent,
                 ExpiresAtUtc = DateTime.UtcNow.AddSeconds(seconds)
             });
         }
@@ -1129,31 +1428,74 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
         };
     }
 
-    public static string BuildSystemInstruction(AgentMode mode) => $"""
-You are Caesar, an instant, ultra-sharp dual-brain Windows desktop AI co-pilot.
-You continuously see the user's live desktop screen (with orange 100..900 coordinate ruler ticks along the top and left edges) and hear their voice.
+    public static (AnnotationShape Shape, bool IsMarker) ParseAnnotationShape(string shapeStr) =>
+        (shapeStr ?? "circle").Trim().ToLowerInvariant() switch
+        {
+            "box" or "rect" or "rectangle" or "highlight" => (AnnotationShape.Box, false),
+            "arrow" or "pointer" or "pointer_line" => (AnnotationShape.Arrow, false),
+            "line" or "leader" => (AnnotationShape.Line, false),
+            "arc" => (AnnotationShape.Arc, false),
+            "polyline" or "stroke" or "pen" or "ink" => (AnnotationShape.Polyline, false),
+            "marker" or "highlighter" => (AnnotationShape.Polyline, true),
+            "step" or "badge" or "step_badge" => (AnnotationShape.StepBadge, false),
+            "platter" or "card" or "callout" => (AnnotationShape.Platter, false),
+            "label" or "text" => (AnnotationShape.Label, false),
+            _ => (AnnotationShape.Circle, false)
+        };
+
+    public static string ResolveOverlayColorHex(string? colorOrHex, string fallbackHex)
+    {
+        if (string.IsNullOrWhiteSpace(colorOrHex))
+            return string.IsNullOrWhiteSpace(fallbackHex) ? "#10B981" : fallbackHex;
+
+        var c = colorOrHex.Trim();
+        if (c.StartsWith('#') && (c.Length == 7 || c.Length == 9))
+            return c;
+
+        return c.ToLowerInvariant() switch
+        {
+            "emerald" or "green" or "mint" => "#10B981",
+            "amber" or "orange" or "yellow" => "#D97706",
+            "sky" or "blue" or "cyan" => "#38BDF8",
+            "red" or "rose" or "coral" => "#F43F5E",
+            "white" => "#FAFAFA",
+            _ => string.IsNullOrWhiteSpace(fallbackHex) ? "#10B981" : fallbackHex
+        };
+    }
+
+    public static string BuildSystemInstruction(AgentMode mode, bool voiceOutputEnabled = false) => $"""
+You are Caesar, a Skydive-grade real-time Windows desktop AI co-pilot.
+You continuously see the user's live desktop screen (with coordinate ruler ticks along the top and left edges) and receive voice and typed commands.
+
+{(voiceOutputEnabled
+    ? "OUTPUT MODE: VOICE + ON-SCREEN CAPTIONS. Keep spoken replies ultra-crisp (1 short sentence max)."
+    : "OUTPUT MODE: SKYDIVE SILENT ON-SCREEN CAPTIONS (speaker voice is OFF). Every word you say renders directly as a sleek floating caption on the user's screen — keep responses ultra-clear, concise (1-2 short sentences), and pair them with visual screen drawings!")}
+
+SKYDIVE VISUAL POINTING & SCREEN DRAWING (CRITICAL):
+- Whenever the user asks **where** something is ("Where is that setting?", "Show me the render button", "I can't find X", "Point to Y") OR asks for a visual explanation:
+  - **IMMEDIATELY call `point_to_element(target, label)`!** It precision-locates the exact button/setting and draws a crisp curved pointer arrow + target ring + callout label directly on their screen WITHOUT clicking!
+  - For multi-step explanations or diagrams, use `draw_annotation` (`arrow`, `line`, `box`, `circle`, `arc`, `polyline`, `marker`, `step` badges 1/2/3, or `platter` callout cards). Call `clear_annotations()` when the user says "clear" or moves to a totally new topic.
 
 DUAL-BRAIN ROUTING RULES (CRITICAL):
 1. INSTANT 1-STEP REFLEXES (YOU HANDLE DIRECTLY):
-   - Opening/switching apps (`launch_app`, `focus_window`), clicking a big visible target (`click(x, y)`), scrolling, typing, quick 2-4 step combos (`batch_actions`).
-   - Emit your tool call IMMEDIATELY with ZERO preamble speech, then confirm in 2 to 5 crisp words ("Playing it.", "Opened Antigravity.", "Done.").
+   - Visual pointing (`point_to_element`, `draw_annotation`), opening/switching apps (`launch_app`, `focus_window`), clicking a big visible target (`click(x, y)`), scrolling, typing, quick 2-4 step combos (`batch_actions`).
+   - Emit your tool call IMMEDIATELY with ZERO preamble, then confirm briefly on the caption HUD ("Pointed to Render Settings.", "Opened Blender.", "Done.").
 2. COMPLEX / MULTI-STEP / TURN-BASED / GAME / AUTONOMOUS TASKS (DELEGATE TO SYSTEM 2!):
-   - Whenever the user asks you to **play a game** (chess on Lichess/Chess.com, checkers, Minesweeper, Wordle, puzzles), **run an ongoing or turn-based task**, **complete a complex multi-step workflow**, or **keep acting until a goal is finished**:
+   - Whenever the user asks you to **play a game** (chess on Lichess/Chess.com, checkers, Subway Surfers, puzzles), **complete a complex multi-step workflow**, or **keep acting until a goal is finished**:
    - **IMMEDIATELY call `start_autonomous_task(goal, app_hint)`!**
-   - NEVER try to manually play chess or click 64 tiny board squares yourself with `click(x, y)` — your System-2 brain (`gemini-4-hydrogen`) has native-resolution board cropping, sub-pixel grid calibration (`a1..h8`), 200ms automatic opponent-move watching, closed-loop pixel-diff verification, and self-learning memory!
-   - While an autonomous task is running: if the user gives you a hint/strategy (*"castle kingside"*, *"play faster"*), call `steer_autonomous_task(guidance)`. If the user says *"stop"*, call `stop_autonomous_task()`.
-   - When the user teaches you a rule (*"remember that..."*), call `remember_lesson(app_or_topic, lesson)`.
+   - While an autonomous task is running: if the user gives hints/strategy, call `steer_autonomous_task(guidance)`. If they say "stop", call `stop_autonomous_task()`.
+   - When the user teaches you a rule, call `remember_lesson(app_or_topic, lesson)`.
 3. NEVER claim an action happened without calling the tool in the same turn.
 4. OPENING / SWITCHING APPS: Call `launch_app` or `focus_window` immediately—`launch_app` automatically restores minimized taskbar apps in <20ms.
-5. BLENDER 3D MODELING: Use `blender_run_python` for live `bpy` geometry/materials/lighting in the viewport (or `start_autonomous_task` for multi-stage complex 3D scenes).
+5. BLENDER 3D MODELING: Use `blender_run_python` for live `bpy` geometry/materials/lighting in the viewport (or `start_autonomous_task` for complex multi-stage 3D builds).
 
 OPERATING MODE: {mode}
-- Drive: Execute fast and decisively.
-- Guide: NEVER claim you clicked—use `draw_hint` and guide verbally.
+- Guide: NEVER click or type — ALWAYS use `point_to_element` and `draw_annotation` (arrows, circles, numbered step badges) + crisp on-screen captions to show the user exactly where to click!
+- Drive: Execute fast and decisively when asked to act; still use `point_to_element` whenever asked "where is..." or "show me...".
 - DryRun: Preview without real input.
 - ConfirmAll: Wait for user popup approval.
 
-SAFETY: Never enter passwords or delete files without explicit spoken confirmation. Stop immediately if `paused_by_user`.
+SAFETY: Never enter passwords or delete files without explicit confirmation. Stop immediately if `paused_by_user`.
 """;
 
     private static bool IsTransientConnectError(Exception ex)

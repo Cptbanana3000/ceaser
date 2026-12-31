@@ -166,17 +166,66 @@ public static class ToolRegistry
                new[] { "keys" },
                useNonBlockingBehavior),
 
-            Fn("draw_hint",
-               "Draw a click-through visual annotation (circle, box, arrow, or label) directly over the user's screen without interfering with clicks. Use heavily in Guide mode or to point things out.",
+            Fn("point_to_element",
+               "SKYDIVE VISUAL POINTER: Precision-locate any button, setting, menu item, toggle, icon, or region on screen (via UIA + Flash-Lite vision) and draw a crisp curved pointer arrow/line + target highlight + callout label directly to it — WITHOUT clicking! ALWAYS call this whenever the user asks 'Where is...', 'Show me...', 'Point to...', or cannot find a setting or button.",
                new JsonObject
                {
-                   ["shape"] = Prop("string", "One of: 'circle', 'box', 'arrow', 'label'."),
+                   ["target"] = Prop("string", "Exact description or visible text of the setting, button, tab, icon, or menu item to point to (e.g. 'Render Properties icon on right sidebar', 'Hardware Acceleration toggle', 'File menu')."),
+                   ["label"] = Prop("string", "Short helpful callout label displayed at the tail of the pointer arrow (e.g. 'Click here for Render Settings')."),
+                   ["style"] = Prop("string", "Visual style: 'arrow' (default curved leader arrow + target ring), 'box', 'circle', or 'platter' (floating explanation card with leader line)."),
+                   ["step_number"] = Prop("integer", "Optional step badge number (1..99) when showing a multi-step walkthrough."),
+                   ["duration_seconds"] = Prop("number", "How long to keep the pointer visible (default 10 seconds, max 45).")
+               },
+               new[] { "target" },
+               useNonBlockingBehavior),
+
+            Fn("draw_annotation",
+               "Draw Skydive-grade click-through vector ink on the user's screen without interfering with clicks: curved/straight arrows, leader lines, boxes, circles, arcs, freehand polylines/highlighter strokes, numbered step badges, or floating platter callout cards.",
+               new JsonObject
+               {
+                   ["shape"] = Prop("string", "One of: 'arrow', 'line', 'box', 'circle', 'arc', 'polyline', 'marker', 'step', 'platter', 'label'."),
+                   ["x"] = Prop("number", "Start or center X coordinate (0..1000)."),
+                   ["y"] = Prop("number", "Start or center Y coordinate (0..1000)."),
+                   ["end_x"] = Prop("number", "Target end X (0..1000) for arrow/line/platter connector, or width/diameter for box/circle/arc."),
+                   ["end_y"] = Prop("number", "Target end Y (0..1000) for arrow/line/platter connector, or height for box/arc."),
+                   ["points"] = new JsonObject
+                   {
+                       ["type"] = "array",
+                       ["description"] = "List of [x, y] normalized 0..1000 coordinates for 'polyline' or 'marker' strokes.",
+                       ["items"] = new JsonObject
+                       {
+                           ["type"] = "array",
+                           ["items"] = new JsonObject { ["type"] = "number" }
+                       }
+                   },
+                   ["title"] = Prop("string", "Optional short title header (for 'platter' info cards)."),
+                   ["label"] = Prop("string", "Callout text or caption next to the annotation."),
+                   ["step_number"] = Prop("integer", "Step number (1..99) for 'step' badges or numbered arrows."),
+                   ["color"] = Prop("string", "Optional color name or #RRGGBB hex (e.g. 'emerald', 'amber', 'sky', 'red', 'white', '#10B981')."),
+                   ["straight"] = Prop("boolean", "Set true for a straight arrow instead of a gentle curve."),
+                   ["keep"] = Prop("boolean", "Set true to keep the drawing on screen until clear_annotations is called."),
+                   ["duration_seconds"] = Prop("number", "Display duration in seconds (default 9, max 45).")
+               },
+               new[] { "shape", "x", "y" },
+               useNonBlockingBehavior),
+
+            Fn("clear_annotations",
+               "Immediately erase all active visual pointers, arrows, boxes, circles, and ink drawings from the user's screen.",
+               new JsonObject(),
+               Array.Empty<string>(),
+               useNonBlockingBehavior),
+
+            Fn("draw_hint",
+               "Legacy alias for draw_annotation: draw a quick circle, box, arrow, line, or label directly over the user's screen without clicking.",
+               new JsonObject
+               {
+                   ["shape"] = Prop("string", "One of: 'circle', 'box', 'arrow', 'line', 'step', 'platter', 'label'."),
                    ["x"] = Prop("number", "X coordinate (0..1000)."),
                    ["y"] = Prop("number", "Y coordinate (0..1000)."),
                    ["width_or_end_x"] = Prop("number", "Width/diameter (0..1000) for box/circle, or end X for arrow."),
                    ["height_or_end_y"] = Prop("number", "Height (0..1000) for box, or end Y for arrow."),
                    ["label"] = Prop("string", "Short text caption next to the annotation."),
-                   ["duration_seconds"] = Prop("number", "How long to display the hint (default 6 seconds).")
+                   ["duration_seconds"] = Prop("number", "How long to display the hint (default 8 seconds).")
                },
                new[] { "shape", "x", "y" },
                useNonBlockingBehavior),

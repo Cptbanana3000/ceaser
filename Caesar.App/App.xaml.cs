@@ -57,8 +57,16 @@ public partial class App : System.Windows.Application
             _orchestrator.StartSafetyHooks();
 
         _overlayWindow = new OverlayWindow();
+        _overlayWindow.ApplySettings(settings);
         _orchestrator.OverlayAnnotationRequested += ann => _overlayWindow?.AddAnnotation(ann);
         _orchestrator.OverlayClearRequested += () => _overlayWindow?.ClearAnnotations();
+        _orchestrator.ModelCaptionChunkReceived += (chunk, isNew, role) =>
+            _overlayWindow?.ShowStreamingModelCaption(chunk, isNew, role);
+        _orchestrator.UserCaptionReceived += userText => _overlayWindow?.ShowUserEcho(userText);
+        _orchestrator.DirectCaptionRequested += (text, role, meta) =>
+            _overlayWindow?.ShowDirectCaption(text, role, meta);
+        _orchestrator.CaptionClearRequested += () => _overlayWindow?.ClearCaption();
+        _orchestrator.SettingsApplied += updated => _overlayWindow?.ApplySettings(updated);
         _overlayWindow.Show();
 
         _pillWindow = new FloatingPillWindow(_orchestrator);
@@ -76,27 +84,100 @@ public partial class App : System.Windows.Application
         }
         else
         {
-            // Verify live overlay + pill initialization cleanly then exit with code 0.
+            // Verify live Skydive pointer arrow + caption HUD + single-icon pill + SettingsWindow cleanly, then exit with code 0.
             _overlayWindow.AddAnnotation(new OverlayAnnotation
             {
-                Shape = AnnotationShape.Circle,
-                X = 500,
-                Y = 500,
-                Label = "Smoke Test OK",
-                ExpiresAtUtc = DateTime.UtcNow.AddSeconds(2)
+                Shape = AnnotationShape.Arrow,
+                X = 360,
+                Y = 380,
+                WidthOrEndX = 500,
+                HeightOrEndY = 500,
+                Label = "Render Engine",
+                StepNumber = 1,
+                AccentHex = settings.OverlayAccentHex,
+                ExpiresAtUtc = DateTime.UtcNow.AddSeconds(3)
             });
+            _overlayWindow.AddAnnotation(new OverlayAnnotation
+            {
+                Shape = AnnotationShape.Box,
+                X = 445,
+                Y = 483,
+                WidthOrEndX = 110,
+                HeightOrEndY = 34,
+                AccentHex = settings.OverlayAccentHex,
+                ExpiresAtUtc = DateTime.UtcNow.AddSeconds(3)
+            });
+            _overlayWindow.ShowDirectCaption("Click Render Engine on the right to switch from EEVEE to Cycles.", "CAESAR", "Silent captions", 3.0);
 
+            var snapshotDir = Environment.GetEnvironmentVariable("CAESAR_UI_SNAPSHOT_DIR");
             var exitTimer = new System.Windows.Threading.DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(1200)
+                Interval = TimeSpan.FromMilliseconds(450)
             };
             exitTimer.Tick += (_, _) =>
             {
                 exitTimer.Stop();
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(snapshotDir))
+                    {
+                        System.IO.Directory.CreateDirectory(snapshotDir);
+                        SaveWindowSnapshot(_pillWindow, System.IO.Path.Combine(snapshotDir, "pill_collapsed.png"));
+                        _pillWindow.SetExpanded(true);
+                        _pillWindow.UpdateLayout();
+                        SaveWindowSnapshot(_pillWindow, System.IO.Path.Combine(snapshotDir, "pill_expanded.png"));
+                        SaveWindowSnapshot(_overlayWindow, System.IO.Path.Combine(snapshotDir, "overlay_hud.png"));
+                    }
+
+                    // Verify SettingsWindow and ConfirmationDialog instantiate and lay out cleanly (using blank dummy key).
+                    var previewSettings = new AppSettings();
+                    var settingsWin = new SettingsWindow(previewSettings);
+                    settingsWin.ShowActivated = false;
+                    settingsWin.Show();
+                    settingsWin.UpdateLayout();
+                    if (!string.IsNullOrWhiteSpace(snapshotDir))
+                    {
+                        SaveWindowSnapshot(settingsWin, System.IO.Path.Combine(snapshotDir, "settings_general.png"));
+                    }
+                    settingsWin.Close();
+
+                    var confirmWin = new ConfirmationDialog("Delete Mesh?", "This is a smoke-test preview.", isRisky: false);
+                    confirmWin.UpdateLayout();
+                    confirmWin.Close();
+                }
+                catch (Exception ex)
+                {
+                    CaesarLogger.Error("Smoke-test UI verification failed", ex);
+                    Shutdown(1);
+                    return;
+                }
                 Shutdown(0);
             };
             exitTimer.Start();
         }
+    }
+
+    private static void SaveWindowSnapshot(Window win, string path)
+    {
+        win.UpdateLayout();
+        int w = Math.Max(1, (int)Math.Ceiling(win.ActualWidth));
+        int h = Math.Max(1, (int)Math.Ceiling(win.ActualHeight));
+        if (w <= 1 || h <= 1) return;
+
+        var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
+            w, h, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        var dv = new System.Windows.Media.DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var vb = new System.Windows.Media.VisualBrush(win);
+            dc.DrawRectangle(vb, null, new Rect(0, 0, w, h));
+        }
+        rtb.Render(dv);
+
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
+        using var fs = System.IO.File.Create(path);
+        encoder.Save(fs);
     }
 
     private static void TryFocusExistingCaesarInstance()

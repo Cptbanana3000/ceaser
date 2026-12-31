@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Caesar Live Bridge",
     "author": "Caesar Windows",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > Caesar",
     "description": "Local TCP bridge (127.0.0.1:9876) enabling the Caesar Windows Gemini Live desktop agent to create and edit 3D models live in the viewport.",
@@ -11,6 +11,7 @@ bl_info = {
 import bpy
 import io
 import json
+import os
 import queue
 import socket
 import threading
@@ -23,17 +24,27 @@ PORT = 9876
 _server_socket = None
 _server_thread = None
 _running = False
+_bind_error = ""
 _work_queue = queue.Queue()
 
 
 def _summarize_scene():
     scene = bpy.context.scene
+    if scene is None:
+        return "No active scene"
     objs = [
         f"{o.name}({o.type}, loc={[round(v, 2) for v in o.location]})"
         for o in list(scene.objects)[:30]
     ]
     active = bpy.context.active_object.name if bpy.context.active_object else "None"
     return f"Active={active} | Objects({len(scene.objects)}): " + ", ".join(objs)
+
+
+def _base_meta():
+    return {
+        "pid": os.getpid(),
+        "blend_file": getattr(bpy.data, "filepath", "") or "",
+    }
 
 
 def _execute_on_main_thread():
@@ -45,10 +56,22 @@ def _execute_on_main_thread():
 
         try:
             cmd = req.get("cmd", "")
+            meta = _base_meta()
             if cmd == "ping":
-                result_box["resp"] = {"ok": True, "output": "pong", "scene": _summarize_scene()}
+                result_box["resp"] = {
+                    **meta,
+                    "ok": True,
+                    "output": "pong",
+                    "scene": _summarize_scene(),
+                }
             elif cmd == "scene_info":
-                result_box["resp"] = {"ok": True, "output": _summarize_scene(), "scene": _summarize_scene()}
+                summary = _summarize_scene()
+                result_box["resp"] = {
+                    **meta,
+                    "ok": True,
+                    "output": summary,
+                    "scene": summary,
+                }
             elif cmd == "exec":
                 code = req.get("code", "")
                 stdout_buf = io.StringIO()
@@ -56,20 +79,33 @@ def _execute_on_main_thread():
                 exec_globals = {"bpy": bpy, "__builtins__": __builtins__}
                 with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
                     exec(code, exec_globals)
-                bpy.context.view_layer.update()
-                for window in bpy.context.window_manager.windows:
-                    for area in window.screen.areas:
-                        area.tag_redraw()
+                if bpy.context.view_layer is not None:
+                    bpy.context.view_layer.update()
+                wm = getattr(bpy.context, "window_manager", None)
+                if wm is not None:
+                    for window in wm.windows:
+                        for area in window.screen.areas:
+                            area.tag_redraw()
                 out = (stdout_buf.getvalue() + stderr_buf.getvalue()).strip()
                 result_box["resp"] = {
+                    **meta,
                     "ok": True,
                     "output": out or "Executed successfully.",
                     "scene": _summarize_scene(),
                 }
             else:
-                result_box["resp"] = {"ok": False, "error": f"Unknown command: {cmd}"}
+                result_box["resp"] = {
+                    **meta,
+                    "ok": False,
+                    "error": f"Unknown command: {cmd}",
+                }
         except Exception:
-            result_box["resp"] = {"ok": False, "error": traceback.format_exc()}
+            result_box["resp"] = {
+                **_base_meta(),
+                "ok": False,
+                "error": traceback.format_exc(),
+                "scene": _summarize_scene(),
+            }
         finally:
             done_event.set()
 
@@ -93,13 +129,22 @@ def _handle_client(conn):
         result_box = {}
         _work_queue.put((req, done, result_box))
         if done.wait(timeout=12.0):
-            resp = result_box.get("resp", {"ok": False, "error": "No response from main thread."})
+            resp = result_box.get(
+                "resp",
+                {**_base_meta(), "ok": False, "error": "No response from main thread."},
+            )
         else:
-            resp = {"ok": False, "error": "Timed out waiting for Blender main thread."}
+            resp = {
+                **_base_meta(),
+                "ok": False,
+                "error": "Timed out waiting for Blender main thread.",
+            }
         conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
     except Exception as exc:
         try:
-            conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            conn.sendall(
+                (json.dumps({**_base_meta(), "ok": False, "error": str(exc)}) + "\n").encode("utf-8")
+            )
         except Exception:
             pass
     finally:
@@ -110,13 +155,24 @@ def _handle_client(conn):
 
 
 def _server_loop():
-    global _server_socket, _running
+    global _server_socket, _running, _bind_error
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((HOST, PORT))
-    srv.listen(8)
-    srv.settimeout(0.5)
-    _server_socket = srv
+    try:
+        srv.bind((HOST, PORT))
+        srv.listen(8)
+        srv.settimeout(0.5)
+        _server_socket = srv
+        _bind_error = ""
+    except OSError as exc:
+        _bind_error = f"Port {PORT} busy (another Blender instance may own it): {exc}"
+        _running = False
+        try:
+            srv.close()
+        except Exception:
+            pass
+        return
+
     while _running:
         try:
             conn, _ = srv.accept()
@@ -128,13 +184,17 @@ def _server_loop():
 
 
 def start_bridge():
-    global _running, _server_thread
+    global _running, _server_thread, _bind_error
     if _running:
+        if not bpy.app.timers.is_registered(_execute_on_main_thread):
+            bpy.app.timers.register(_execute_on_main_thread, first_interval=0.05, persistent=True)
         return
+    _bind_error = ""
     _running = True
     _server_thread = threading.Thread(target=_server_loop, daemon=True)
     _server_thread.start()
-    bpy.app.timers.register(_execute_on_main_thread, first_interval=0.05)
+    if not bpy.app.timers.is_registered(_execute_on_main_thread):
+        bpy.app.timers.register(_execute_on_main_thread, first_interval=0.05, persistent=True)
 
 
 def stop_bridge():
@@ -146,6 +206,11 @@ def stop_bridge():
         except Exception:
             pass
         _server_socket = None
+    try:
+        if bpy.app.timers.is_registered(_execute_on_main_thread):
+            bpy.app.timers.unregister(_execute_on_main_thread)
+    except Exception:
+        pass
 
 
 class CAESAR_OT_toggle_bridge(bpy.types.Operator):
@@ -158,7 +223,10 @@ class CAESAR_OT_toggle_bridge(bpy.types.Operator):
             self.report({"INFO"}, "Caesar Live Bridge stopped.")
         else:
             start_bridge()
-            self.report({"INFO"}, f"Caesar Live Bridge listening on {HOST}:{PORT}.")
+            if _bind_error:
+                self.report({"WARNING"}, _bind_error)
+            else:
+                self.report({"INFO"}, f"Caesar Live Bridge listening on {HOST}:{PORT} (PID {os.getpid()}).")
         return {"FINISHED"}
 
 
@@ -171,8 +239,14 @@ class CAESAR_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        status = f"Listening on {HOST}:{PORT}" if _running else "Stopped"
-        layout.label(text=f"Status: {status}")
+        if _running:
+            layout.label(text=f"Status: Listening on {HOST}:{PORT}")
+            layout.label(text=f"PID: {os.getpid()} (persistent)")
+        elif _bind_error:
+            layout.label(text="Status: Port 9876 busy")
+            layout.label(text="Close extra Blender window")
+        else:
+            layout.label(text="Status: Stopped")
         layout.operator(
             "caesar.toggle_bridge",
             text="Stop Bridge" if _running else "Start Bridge",

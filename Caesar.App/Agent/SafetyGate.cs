@@ -25,6 +25,9 @@ public sealed class SafetyGate
         "list_windows",
         "inspect_ui_tree",
         "locate_target_precise",
+        "point_to_element",
+        "draw_annotation",
+        "clear_annotations",
         "draw_hint",
         "wait_and_observe"
     };

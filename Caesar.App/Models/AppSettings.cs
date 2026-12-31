@@ -23,6 +23,21 @@ public sealed class AppSettings
     public string VadSpeedProfile { get; set; } = "Snappy";
     public AgentMode DefaultMode { get; set; } = AgentMode.Drive;
 
+    // Skydive v7: Caption-First Silent Mode & Visual Screen Ink
+    /// <summary>
+    /// When false (Skydive default), Caesar listens to voice/text and displays streaming on-screen captions
+    /// + draws pointer lines/annotations directly on screen without speaking aloud.
+    /// </summary>
+    public bool VoiceOutputEnabled { get; set; } = false;
+    public bool ShowCaptionsHud { get; set; } = true;
+    public string CaptionPosition { get; set; } = "Bottom"; // Bottom | Top
+    public bool EnableScreenDrawings { get; set; } = true;
+    public string OverlayAccentHex { get; set; } = "#10B981";
+    public bool HideFromScreenCapture { get; set; } = true;
+
+    public double? SavedOrbLeft { get; set; }
+    public double? SavedOrbTop { get; set; }
+
     public double ScreenCaptureFps { get; set; } = 1.0;
     public int MaxCaptureWidth { get; set; } = 1280;
     public int JpegQuality { get; set; } = 72;
@@ -80,13 +95,15 @@ public sealed class AppSettings
                         loaded.PlannerModel = "gemini-4-hydrogen";
                     if (string.IsNullOrWhiteSpace(loaded.PlannerThinkingProfile))
                         loaded.PlannerThinkingProfile = "Adaptive";
+                    if (string.IsNullOrWhiteSpace(loaded.OverlayAccentHex))
+                        loaded.OverlayAccentHex = "#10B981";
+                    if (string.IsNullOrWhiteSpace(loaded.CaptionPosition))
+                        loaded.CaptionPosition = "Bottom";
                     return loaded;
                 }
             }
             else if (File.Exists(legacyPath))
             {
-                // Seamless one-time migration from FreefallWindows -> Caesar (keeps saved API key & safety prefs,
-                // while upgrading to Caesar's Charon voice + ultra-fast Flash-Lite grounder).
                 var json = File.ReadAllText(legacyPath);
                 var migrated = JsonSerializer.Deserialize<AppSettings>(json, JsonOpts);
                 if (migrated is not null)
@@ -96,6 +113,10 @@ public sealed class AppSettings
                     migrated.VadSpeedProfile = "Snappy";
                     migrated.EnableLiveEdgeRuler = true;
                     migrated.MuteMicWhileAiSpeaks = true;
+                    migrated.VoiceOutputEnabled = false;
+                    migrated.ShowCaptionsHud = true;
+                    migrated.EnableScreenDrawings = true;
+                    migrated.OverlayAccentHex = "#10B981";
                     migrated.SaveToPath(primaryPath);
                     return migrated;
                 }

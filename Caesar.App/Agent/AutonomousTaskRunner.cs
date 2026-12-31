@@ -879,8 +879,27 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     anyMutated = true;
                     var resp = await _blenderBridge.ExecutePythonAsync(
                         settings.BlenderBridgeHost, settings.BlenderBridgePort, a.Code, ct);
-                    log.Add($"blender({a.Label}):{(resp.Ok ? "ok" : resp.Error)}");
-                    if (!resp.Ok) failed = true;
+                    var (mismatched, focusedBridge, pidNote) =
+                        BlenderBridgeClient.EnsureConnectedBlenderFocused(resp.BlenderPid);
+                    if (focusedBridge)
+                        await Task.Delay(180, ct);
+
+                    if (resp.Ok)
+                    {
+                        var outPart = string.IsNullOrWhiteSpace(resp.Output) ? "" : $" | out={Truncate(resp.Output.Replace('\n', ' '), 140)}";
+                        var scenePart = string.IsNullOrWhiteSpace(resp.SceneSummary) ? "" : $" | scene={Truncate(resp.SceneSummary, 220)}";
+                        var pidPart = string.IsNullOrWhiteSpace(pidNote) ? "" : $" | {pidNote}";
+                        log.Add($"blender({a.Label}):OK{outPart}{scenePart}{pidPart}");
+                    }
+                    else
+                    {
+                        var errPart = Truncate((resp.Error ?? "unknown error").Replace('\n', ' '), 240);
+                        var scenePart = string.IsNullOrWhiteSpace(resp.SceneSummary) ? "" : $" | scene={Truncate(resp.SceneSummary, 160)}";
+                        log.Add($"blender({a.Label}):ERR={errPart}{scenePart}");
+                        failed = true;
+                    }
+                    if (mismatched && !focusedBridge)
+                        failed = true;
                     break;
                 }
 

@@ -11,5 +11,65 @@
         Focusable="False"
         IsHitTestVisible="False"
         ResizeMode="NoResize">
-    <Canvas x:Name="InkCanvas" IsHitTestVisible="False" />
+    <Grid IsHitTestVisible="False">
+        <!-- Fullscreen Click-Through Skydive Ink Canvas -->
+        <Canvas x:Name="InkCanvas" IsHitTestVisible="False" />
+
+        <!-- Floating Click-Through Live Captions HUD (Skydive Platter) -->
+        <Border x:Name="CaptionPlatter"
+                Visibility="Collapsed"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Margin="24,72,24,44"
+                MaxWidth="600"
+                MinWidth="220"
+                Background="#EE09090B"
+                BorderBrush="#27272A"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="16,12"
+                IsHitTestVisible="False">
+            <StackPanel>
+                <!-- Header Row: Caesar Indicator + Subtle User Echo -->
+                <DockPanel Margin="0,0,0,4">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="CaptionAccentDot"
+                                 Width="7"
+                                 Height="7"
+                                 Fill="#10B981"
+                                 Margin="0,0,8,0"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="CaptionRoleText"
+                                   Text="CAESAR"
+                                   Foreground="#A1A1AA"
+                                   FontFamily="Segoe UI Variable Text, Segoe UI"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <TextBlock x:Name="CaptionMetaText"
+                               DockPanel.Dock="Right"
+                               Text=""
+                               Foreground="#71717A"
+                               FontFamily="Segoe UI Variable Text, Segoe UI"
+                               FontSize="11"
+                               MaxWidth="360"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center"
+                               Margin="16,0,0,0" />
+                </DockPanel>
+
+                <!-- Primary Streaming AI Caption Text -->
+                <TextBlock x:Name="CaptionBodyText"
+                           Text=""
+                           Foreground="#FAFAFA"
+                           FontFamily="Segoe UI Variable Text, Segoe UI"
+                           FontSize="14"
+                           FontWeight="Normal"
+                           LineHeight="20"
+                           TextWrapping="Wrap" />
+            </StackPanel>
+        </Border>
+    </Grid>
 </Window>
