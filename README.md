@@ -12,6 +12,9 @@ A native **C# (.NET 8 + WPF/Win32)** real-time voice + vision desktop AI co-pilo
   - Full Skydive drawing grammar rendered directly on screen with dark contrast halos: curved pointer arrows (`point_to_element`), leader lines, callout boxes, circles, arcs, polylines/markers, numbered step badges, and anchored info platters (`draw_annotation`, `clear_annotations`).
 - **Redesigned Settings Window:**
   - Sidebar-driven obsidian Settings UI (`General`, `Voice & Captions`, `Models & Brain`, `Screen & Overlay`, `Safety`, `Integrations`) with custom dark switches, overlay accent presets, icon position reset, memory manager, and live Blender Bridge diagnostics.
+- **Full Human Mouse & Keyboard Control for Blender, FL Studio & Dense Creative Apps:**
+  - Defaults to **Human GUI-First Mode** (`PreferHumanGuiControl = true`) with smooth hover (`move_mouse`), modifier+click/drag/scroll combos (`Shift+MMB` Blender pan, `Alt+Click` edge loops & FL Studio knob reset, `Ctrl+Drag` fine FL Studio rotary knobs, `Ctrl/Alt+Scroll` DAW timeline zoom), and persistent `hold_key`/`release_key` (with automatic safety key-release on pause/stop).
+  - **Native-Resolution UI Magnifier (`inspect_roi`):** System 2 can zoom into dense panels (FL Studio Channel Rack, Piano Roll, Mixer, Blender Properties/Outliner/Shader Nodes) at native pixels with an exact global `0..1000` emerald coordinate ruler stamped onto Image 2, plus Skydive-style stale-window freshness protection before clicking.
 - **Blender 5.2 Live Bridge v1.1 (`blender-bridge/caesar_blender_bridge.py`):**
   - Uses `bpy.app.timers.register(..., persistent=True)` so `File → New` / `read_homefile()` never disconnects the bridge.
   - Returns Blender's `pid`, `blend_file`, and scene summary on every response, automatically focusing the connected Blender instance when multiple Blender windows are open and feeding execution output + scene state directly back into the autonomous planner.

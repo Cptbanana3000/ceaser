@@ -150,15 +150,18 @@ public sealed class ScreenCaptureService
     }
 
     /// <summary>
-    /// Captures a high-clarity full-screen grid frame PLUS (when a grid or ROI is calibrated)
-    /// a razor-sharp native-resolution crop of that region with subtle cell borders & labels (e.g. a1..h8)
-    /// so the System-2 Planner can read every detail and verify grid alignment directly!
+    /// Captures a high-clarity full-screen grid frame PLUS (when a grid, inspectRoi, or watchRoi is active)
+    /// a razor-sharp native-resolution magnified crop of that region.
+    /// - When a grid is calibrated: overlays crisp cell borders & labels (e.g. a1..h8).
+    /// - When inspecting a dense UI panel (FL Studio Channel Rack/Mixer/Piano Roll, Blender Properties/Nodes):
+    ///   overlays a fine global-coordinate (0..1000) sub-ruler so System 2 can read exact click coordinates to ~1px!
     /// </summary>
     public PlannerObservationFrames CapturePlannerObservation(
         LearnedGridCalibration? activeGrid = null,
         NormalizedRect? watchRoi = null,
+        NormalizedRect? inspectRoi = null,
         int fullMaxWidth = 1280,
-        int roiMaxDim = 896,
+        int roiMaxDim = 960,
         int jpegQuality = 80)
     {
         var bounds = Win32Api.GetVirtualScreenBounds();
@@ -168,9 +171,12 @@ public sealed class ScreenCaptureService
             g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
         }
 
-        var effectiveRoi = activeGrid?.Bounds is { IsValid: true } gb
-            ? gb
-            : (watchRoi is { IsValid: true } wr ? wr : null);
+        bool usingInspectMagnifier = inspectRoi is { IsValid: true };
+        var effectiveRoi = usingInspectMagnifier
+            ? inspectRoi!.Clamp()
+            : (activeGrid?.Bounds is { IsValid: true } gb
+                ? gb
+                : (watchRoi is { IsValid: true } wr ? wr.Clamp() : null));
 
         byte[] regionLuma;
         byte[]? croppedJpeg = null;
@@ -189,8 +195,9 @@ public sealed class ScreenCaptureService
             using var roiRaw = fullBmp.Clone(localCrop, PixelFormat.Format24bppRgb);
             regionLuma = ComputeSizedLuma(roiRaw, 64, 64);
 
-            // Render native-res (up to roiMaxDim) cropped view with calibrated grid overlay!
-            double scale = Math.Min(1.0, (double)roiMaxDim / Math.Max(roiRaw.Width, roiRaw.Height));
+            // Render native-res (up to roiMaxDim, with gentle 1.4x magnify for tiny UI panels) cropped view!
+            double maxScale = usingInspectMagnifier ? 1.45 : 1.0;
+            double scale = Math.Min(maxScale, (double)roiMaxDim / Math.Max(1, Math.Max(roiRaw.Width, roiRaw.Height)));
             int outW = Math.Max(64, (int)Math.Round(roiRaw.Width * scale));
             int outH = Math.Max(64, (int)Math.Round(roiRaw.Height * scale));
 
@@ -201,22 +208,30 @@ public sealed class ScreenCaptureService
                 rg.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 rg.DrawImage(roiRaw, 0, 0, outW, outH);
 
-                if (activeGrid is not null && activeGrid.Bounds.IsValid)
+                if (usingInspectMagnifier)
+                {
+                    DrawGlobalCoordinateRulerOnCrop(rg, outW, outH, effectiveRoi);
+                }
+                else if (activeGrid is not null && activeGrid.Bounds.IsValid)
                 {
                     DrawCalibratedGridOverlay(rg, outW, outH, activeGrid);
                 }
+                else
+                {
+                    DrawGlobalCoordinateRulerOnCrop(rg, outW, outH, effectiveRoi);
+                }
             }
-            croppedJpeg = EncodeJpeg(roiOut, Math.Max(jpegQuality, 84));
+            croppedJpeg = EncodeJpeg(roiOut, Math.Max(jpegQuality, 85));
         }
         else
         {
             regionLuma = ComputeSizedLuma(fullBmp, 64, 64);
         }
 
-        // Render full desktop with crisp 0..1000 coordinate grid (plus calibrated grid outline if present).
+        // Render full desktop with crisp 0..1000 coordinate grid (plus calibrated grid / magnifier outline if present).
         int targetW = bounds.Width;
         int targetH = bounds.Height;
-        // When a cropped high-res grid is already attached, 960px full context saves latency while showing clocks/banners clearly.
+        // When a cropped high-res image is already attached, 960px full context saves latency while showing full layout clearly.
         int chosenFullMaxW = croppedJpeg is not null ? Math.Min(fullMaxWidth, 960) : fullMaxWidth;
         if (chosenFullMaxW > 0 && targetW > chosenFullMaxW)
         {
@@ -233,7 +248,16 @@ public sealed class ScreenCaptureService
             sg.DrawImage(fullBmp, 0, 0, targetW, targetH);
             DrawNormalizedGrid(sg, targetW, targetH);
 
-            if (activeGrid is not null && activeGrid.Bounds.IsValid)
+            if (usingInspectMagnifier && effectiveRoi is not null)
+            {
+                float rx = (float)(effectiveRoi.Left / 1000.0 * targetW);
+                float ry = (float)(effectiveRoi.Top / 1000.0 * targetH);
+                float rw = (float)(effectiveRoi.Width / 1000.0 * targetW);
+                float rh = (float)(effectiveRoi.Height / 1000.0 * targetH);
+                using var boxPen = new Pen(Color.FromArgb(230, 16, 185, 129), 2.5f);
+                sg.DrawRectangle(boxPen, rx, ry, rw, rh);
+            }
+            else if (activeGrid is not null && activeGrid.Bounds.IsValid)
             {
                 var b = activeGrid.Bounds;
                 float rx = (float)(b.Left / 1000.0 * targetW);
@@ -423,6 +447,60 @@ public sealed class ScreenCaptureService
             g.DrawString(lbl, font, textBrush, 11, py - 6);
         }
     }
+
+    /// <summary>
+    /// Overlays a crisp fine grid stamped with EXACT global 0..1000 desktop coordinates onto a magnified ROI crop.
+    /// Lets the vision planner read exact global (x, y) coordinates of tiny FL Studio knobs/steps or Blender icons directly!
+    /// </summary>
+    public static void DrawGlobalCoordinateRulerOnCrop(Graphics g, int width, int height, NormalizedRect roi)
+    {
+        var c = roi.Clamp();
+        double spanX = Math.Max(1.0, c.Width);
+        double spanY = Math.Max(1.0, c.Height);
+
+        int stepX = ChooseRulerStep(spanX);
+        int stepY = ChooseRulerStep(spanY);
+
+        using var borderPen = new Pen(Color.FromArgb(215, 16, 185, 129), 2f);
+        using var linePen = new Pen(Color.FromArgb(80, 16, 185, 129), 1f);
+        using var bgBrush = new SolidBrush(Color.FromArgb(185, 9, 9, 11));
+        using var textBrush = new SolidBrush(Color.FromArgb(245, 250, 250, 250));
+        using var font = new Font("Segoe UI", 8f, FontStyle.Bold);
+
+        g.DrawRectangle(borderPen, 1, 1, width - 2, height - 2);
+
+        int firstX = (int)(Math.Ceiling(c.Left / stepX) * stepX);
+        for (int gx = firstX; gx < c.Right; gx += stepX)
+        {
+            float px = (float)((gx - c.Left) / spanX * width);
+            if (px < 18 || px > width - 18) continue;
+            g.DrawLine(linePen, px, 0, px, height);
+            var lbl = gx.ToString();
+            var sz = g.MeasureString(lbl, font);
+            g.FillRectangle(bgBrush, px - sz.Width / 2f, 2, sz.Width, sz.Height - 1);
+            g.DrawString(lbl, font, textBrush, px - sz.Width / 2f, 2);
+        }
+
+        int firstY = (int)(Math.Ceiling(c.Top / stepY) * stepY);
+        for (int gy = firstY; gy < c.Bottom; gy += stepY)
+        {
+            float py = (float)((gy - c.Top) / spanY * height);
+            if (py < 18 || py > height - 14) continue;
+            g.DrawLine(linePen, 0, py, width, py);
+            var lbl = gy.ToString();
+            var sz = g.MeasureString(lbl, font);
+            g.FillRectangle(bgBrush, 2, py - sz.Height / 2f, sz.Width, sz.Height - 1);
+            g.DrawString(lbl, font, textBrush, 2, py - sz.Height / 2f);
+        }
+    }
+
+    public static int ChooseRulerStep(double span) => span switch
+    {
+        <= 120 => 10,
+        <= 260 => 25,
+        <= 550 => 50,
+        _ => 100
+    };
 
     private static void DrawNormalizedGrid(Graphics g, int width, int height)
     {

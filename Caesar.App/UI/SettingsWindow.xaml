@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Caesar Settings"
         Width="780"
-        Height="560"
+        Height="620"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -334,6 +334,37 @@
             </Setter>
         </Style>
 
+        <!-- Sleek Minimal Dark ScrollBar (zero default Windows light-gray chrome) -->
+        <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="7" />
+            <Setter Property="MinWidth" Value="7" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent" Margin="1,4,2,4">
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                    <Thumb>
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="ThumbBd" Background="#27272A" CornerRadius="3" />
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#3F3F46" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Sidebar Navigation RadioButton -->
         <Style x:Key="NavTab" TargetType="RadioButton">
             <Setter Property="Foreground" Value="#A1A1AA" />
@@ -553,6 +584,16 @@
                                         <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
                                             <TextBlock Text="Default operating mode" Style="{StaticResource RowTitle}" />
                                             <TextBlock Text="Guide draws arrows &amp; captions without clicking; Drive executes directly." Style="{StaticResource RowSubtitle}" />
+                                        </StackPanel>
+                                    </DockPanel>
+
+                                    <Border Style="{StaticResource RowDivider}" />
+
+                                    <DockPanel>
+                                        <CheckBox x:Name="PreferHumanGuiCheck" DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" />
+                                        <StackPanel Margin="0,0,16,0">
+                                            <TextBlock Text="Human mouse &amp; keyboard control first" Style="{StaticResource RowTitle}" />
+                                            <TextBlock Text="Drives Blender, FL Studio, and all apps using real clicks, hover, drags, modifiers, and shortcuts instead of Python scripts." Style="{StaticResource RowSubtitle}" />
                                         </StackPanel>
                                     </DockPanel>
 

@@ -19,6 +19,14 @@ public sealed record ClickOutcome(
 public sealed class InputController
 {
     public const long CaesarExtraInfoTag = 0x46524545; // 'FREE'
+    private readonly object _heldKeysLock = new();
+    private readonly HashSet<ushort> _heldKeys = new();
+
+    public IReadOnlyList<ushort> GetHeldVirtualKeys()
+    {
+        lock (_heldKeysLock)
+            return _heldKeys.ToArray();
+    }
 
     public static (int PixelX, int PixelY) NormalizedToVirtualPixel(double normX, double normY, Win32Api.RECT virtualBounds)
     {
@@ -43,7 +51,43 @@ public sealed class InputController
     {
         var bounds = Win32Api.GetVirtualScreenBounds();
         var (px, py) = NormalizedToVirtualPixel(normX, normY, bounds);
+        Win32Api.SetCursorPos(px, py);
         MoveMouseAbsolute(px, py, bounds);
+    }
+
+    /// <summary>
+    /// Smoothly moves the cursor to normalized (0..1000) coordinates without clicking.
+    /// Crucial for Blender cascading menus (Shift+A), Loop Cut (Ctrl+R) edge hovering,
+    /// interactive G/R/S mouse transforms, and FL Studio hover highlights/tooltips.
+    /// </summary>
+    public async Task HoverNormalizedAsync(
+        double normX,
+        double normY,
+        int steps = 8,
+        CancellationToken ct = default)
+    {
+        var bounds = Win32Api.GetVirtualScreenBounds();
+        var (tx, ty) = NormalizedToVirtualPixel(normX, normY, bounds);
+        Win32Api.GetCursorPos(out var cur);
+
+        int clampedSteps = Math.Clamp(steps, 1, 30);
+        if (Math.Abs(cur.X - tx) <= 2 && Math.Abs(cur.Y - ty) <= 2)
+        {
+            Win32Api.SetCursorPos(tx, ty);
+            MoveMouseAbsolute(tx, ty, bounds);
+            return;
+        }
+
+        for (int i = 1; i <= clampedSteps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            double t = (double)i / clampedSteps;
+            int cx = (int)Math.Round(cur.X + (tx - cur.X) * t);
+            int cy = (int)Math.Round(cur.Y + (ty - cur.Y) * t);
+            MoveMouseAbsolute(cx, cy, bounds);
+            await Task.Delay(6, ct);
+        }
+        Win32Api.SetCursorPos(tx, ty);
     }
 
     public async Task<ClickOutcome> ClickNormalizedAsync(
@@ -52,7 +96,8 @@ public sealed class InputController
         string button = "left",
         int clickCount = 1,
         Func<bool, Task>? setOwnUiClickThrough = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? modifiers = null)
     {
         var bounds = Win32Api.GetVirtualScreenBounds();
         var (px, py) = NormalizedToVirtualPixel(normX, normY, bounds);
@@ -74,10 +119,11 @@ public sealed class InputController
             }
         }
 
+        var tempModsPressed = new List<ushort>();
         try
         {
             // Activate target window under the click point if it isn't already foreground,
-            // preventing the first click from being eaten as a focus-only click in browsers/Electron apps.
+            // preventing the first click from being eaten as a focus-only click in browsers/Electron/DAW apps.
             string targetTitle = string.Empty;
             string targetProc = string.Empty;
             if (rootAtPoint != IntPtr.Zero)
@@ -93,10 +139,12 @@ public sealed class InputController
                 }
             }
 
-            // Dual positioning (SetCursorPos + absolute SendInput) guarantees reliable hover in Chromium/WPF/Blender.
+            // Dual positioning (SetCursorPos + absolute SendInput) guarantees reliable hover in Chromium/WPF/Blender/FL Studio.
             Win32Api.SetCursorPos(px, py);
             uint moveSent = MoveMouseAbsolute(px, py, bounds);
             await Task.Delay(18, ct);
+
+            tempModsPressed = await PressTemporaryModifiersAsync(modifiers, ct);
 
             var (downFlag, upFlag) = GetButtonFlags(button);
             int count = Math.Clamp(clickCount, 1, 3);
@@ -119,12 +167,14 @@ public sealed class InputController
                     $"Windows blocked SendInput at ({px},{py}) on '{targetTitle}' ({targetProc}). Target app may be running as Administrator (UIPI).");
             }
 
+            var modSuffix = modifiers is { Count: > 0 } ? $" +{string.Join("+", modifiers)}" : string.Empty;
             return new ClickOutcome(
                 true, px, py, actualPt.X, actualPt.Y, targetTitle, targetProc,
-                $"Clicked ({normX:0},{normY:0}) [px {actualPt.X},{actualPt.Y}] {button} x{count} on '{targetTitle}' ({targetProc}).");
+                $"Clicked ({normX:0},{normY:0}) [px {actualPt.X},{actualPt.Y}] {button}{modSuffix} x{count} on '{targetTitle}' ({targetProc}).");
         }
         finally
         {
+            ReleaseTemporaryModifiers(tempModsPressed);
             if (temporarilyPassedThrough && setOwnUiClickThrough is not null)
             {
                 await Task.Delay(15, ct);
@@ -140,31 +190,61 @@ public sealed class InputController
         double endY,
         string button = "left",
         int steps = 16,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? modifiers = null,
+        int holdStartMs = 25)
     {
         var bounds = Win32Api.GetVirtualScreenBounds();
         var (sx, sy) = NormalizedToVirtualPixel(startX, startY, bounds);
         var (ex, ey) = NormalizedToVirtualPixel(endX, endY, bounds);
         var (downFlag, upFlag) = GetButtonFlags(button);
 
-        Win32Api.SetCursorPos(sx, sy);
-        MoveMouseAbsolute(sx, sy, bounds);
-        await Task.Delay(20, ct);
-        SendMouseFlagsAtAbsolute(downFlag, sx, sy, bounds);
-        await Task.Delay(25, ct);
-
-        int clampedSteps = Math.Clamp(steps, 4, 60);
-        for (int i = 1; i <= clampedSteps; i++)
+        // Ensure target window under drag start is active so Blender/FL Studio register drags immediately.
+        var ownPid = (uint)Environment.ProcessId;
+        var rootAtPoint = Win32Api.GetRootWindowAtPoint(sx, sy);
+        if (rootAtPoint != IntPtr.Zero)
         {
-            double t = (double)i / clampedSteps;
-            int cx = (int)Math.Round(sx + (ex - sx) * t);
-            int cy = (int)Math.Round(sy + (ey - sy) * t);
-            MoveMouseAbsolute(cx, cy, bounds);
-            await Task.Delay(8, ct);
+            Win32Api.GetWindowThreadProcessId(rootAtPoint, out uint targetPid);
+            if (targetPid != ownPid && Win32Api.GetForegroundWindow() != rootAtPoint)
+            {
+                Win32Api.ForceForegroundWindow(rootAtPoint);
+                await Task.Delay(25, ct);
+            }
         }
 
-        await Task.Delay(18, ct);
-        SendMouseFlagsAtAbsolute(upFlag, ex, ey, bounds);
+        var tempModsPressed = new List<ushort>();
+        bool buttonDown = false;
+        try
+        {
+            Win32Api.SetCursorPos(sx, sy);
+            MoveMouseAbsolute(sx, sy, bounds);
+            await Task.Delay(20, ct);
+
+            tempModsPressed = await PressTemporaryModifiersAsync(modifiers, ct);
+
+            SendMouseFlagsAtAbsolute(downFlag, sx, sy, bounds);
+            buttonDown = true;
+            await Task.Delay(Math.Clamp(holdStartMs, 10, 400), ct);
+
+            int clampedSteps = Math.Clamp(steps, 4, 60);
+            for (int i = 1; i <= clampedSteps; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                double t = (double)i / clampedSteps;
+                int cx = (int)Math.Round(sx + (ex - sx) * t);
+                int cy = (int)Math.Round(sy + (ey - sy) * t);
+                MoveMouseAbsolute(cx, cy, bounds);
+                await Task.Delay(8, ct);
+            }
+
+            await Task.Delay(18, ct);
+        }
+        finally
+        {
+            if (buttonDown)
+                SendMouseFlagsAtAbsolute(upFlag, ex, ey, bounds);
+            ReleaseTemporaryModifiers(tempModsPressed);
+        }
     }
 
     public async Task ScrollNormalizedAsync(
@@ -172,7 +252,8 @@ public sealed class InputController
         double normY,
         int deltaX = 0,
         int deltaY = -3,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? modifiers = null)
     {
         var bounds = Win32Api.GetVirtualScreenBounds();
         var (px, py) = NormalizedToVirtualPixel(normX, normY, bounds);
@@ -180,13 +261,113 @@ public sealed class InputController
         MoveMouseAbsolute(px, py, bounds);
         await Task.Delay(15, ct);
 
-        if (deltaY != 0)
+        var tempModsPressed = new List<ushort>();
+        try
         {
-            SendWheel(Win32Api.MOUSEEVENTF_WHEEL, deltaY * 120);
+            tempModsPressed = await PressTemporaryModifiersAsync(modifiers, ct);
+            if (deltaY != 0)
+            {
+                SendWheel(Win32Api.MOUSEEVENTF_WHEEL, deltaY * 120);
+            }
+            if (deltaX != 0)
+            {
+                SendWheel(Win32Api.MOUSEEVENTF_HWHEEL, deltaX * 120);
+            }
+            if (tempModsPressed.Count > 0)
+                await Task.Delay(15, ct);
         }
-        if (deltaX != 0)
+        finally
         {
-            SendWheel(Win32Api.MOUSEEVENTF_HWHEEL, deltaX * 120);
+            ReleaseTemporaryModifiers(tempModsPressed);
+        }
+    }
+
+    /// <summary>
+    /// Holds a key physically down across subsequent actions (mirroring Skydive's computer.hold).
+    /// Tracked internally so emergency stop, human pause, or session disconnect always releases it cleanly.
+    /// </summary>
+    public async Task<bool> HoldKeyAsync(string rawKey, CancellationToken ct = default)
+    {
+        if (!TryParseVirtualKey(rawKey, out var vk))
+            return false;
+
+        lock (_heldKeysLock)
+            _heldKeys.Add(vk);
+
+        SendVirtualKey(vk, keyUp: false);
+        await Task.Delay(15, ct);
+        return true;
+    }
+
+    /// <summary>Releases a previously held key (mirroring Skydive's computer.release).</summary>
+    public async Task<bool> ReleaseKeyAsync(string rawKey, CancellationToken ct = default)
+    {
+        if (!TryParseVirtualKey(rawKey, out var vk))
+            return false;
+
+        lock (_heldKeysLock)
+            _heldKeys.Remove(vk);
+
+        SendVirtualKey(vk, keyUp: true);
+        await Task.Delay(12, ct);
+        return true;
+    }
+
+    /// <summary>Immediately releases every key currently held via HoldKeyAsync so no key ever gets stuck.</summary>
+    public int ReleaseAllHeldKeys()
+    {
+        ushort[] toRelease;
+        lock (_heldKeysLock)
+        {
+            if (_heldKeys.Count == 0) return 0;
+            toRelease = _heldKeys.ToArray();
+            _heldKeys.Clear();
+        }
+
+        for (int i = toRelease.Length - 1; i >= 0; i--)
+        {
+            try { SendVirtualKey(toRelease[i], keyUp: true); } catch { }
+        }
+        return toRelease.Length;
+    }
+
+    public static List<ushort> ParseModifierVirtualKeys(IReadOnlyList<string>? modifiers)
+    {
+        var result = new List<ushort>();
+        if (modifiers is null || modifiers.Count == 0) return result;
+        foreach (var raw in modifiers)
+        {
+            if (TryParseVirtualKey(raw, out var vk) && !result.Contains(vk))
+                result.Add(vk);
+        }
+        return result;
+    }
+
+    private async Task<List<ushort>> PressTemporaryModifiersAsync(IReadOnlyList<string>? modifiers, CancellationToken ct)
+    {
+        var vks = ParseModifierVirtualKeys(modifiers);
+        var pressed = new List<ushort>();
+        if (vks.Count == 0) return pressed;
+
+        foreach (var vk in vks)
+        {
+            bool alreadyHeld;
+            lock (_heldKeysLock)
+                alreadyHeld = _heldKeys.Contains(vk);
+            if (alreadyHeld) continue;
+
+            SendVirtualKey(vk, keyUp: false);
+            pressed.Add(vk);
+            await Task.Delay(12, ct);
+        }
+        return pressed;
+    }
+
+    private static void ReleaseTemporaryModifiers(List<ushort> pressed)
+    {
+        for (int i = pressed.Count - 1; i >= 0; i--)
+        {
+            try { SendVirtualKey(pressed[i], keyUp: true); } catch { }
         }
     }
 

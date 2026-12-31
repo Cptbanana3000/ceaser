@@ -295,7 +295,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                         Settings.LiveModel,
                         Settings.VoiceName,
                         Settings.ThinkingLevel,
-                        BuildSystemInstruction(_mode, _voiceOutputEnabled),
+                        BuildSystemInstruction(_mode, _voiceOutputEnabled, Settings.PreferHumanGuiControl),
                         silenceDurationMs: Settings.EffectiveSilenceDurationMs,
                         ct: ct);
                     lastConnectErr = null;
@@ -336,6 +336,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
     public async Task StopSessionAsync(bool preserveErrorState = false)
     {
         await _autonomousRunner.StopAsync("Session stopped.");
+        _input.ReleaseAllHeldKeys();
         _safetyHooks.SetAgentDrivingState(false);
 
         var cts = _sessionCts;
@@ -444,6 +445,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
 
     private void OnEmergencyStopTriggered(string reason)
     {
+        _input.ReleaseAllHeldKeys();
         _audio.FlushPlayback();
         _safetyHooks.SetAgentDrivingState(false);
         SetState(SessionState.PausedByHuman, "Paused (Human Override)");
@@ -721,7 +723,21 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                     var desc = GetStr(call.Args, "description");
                     string button = GetStr(call.Args, "button", "left");
                     int count = (int)Math.Round(GetDouble(call.Args, "click_count", 1));
-                    return await ExecuteClickTargetInternalAsync(desc, button, count, toolSw, ct);
+                    var mods = GetStrList(call.Args, "modifiers");
+                    return await ExecuteClickTargetInternalAsync(desc, button, count, mods, toolSw, ct);
+                }
+
+                case "move_mouse":
+                {
+                    double x = GetDouble(call.Args, "x");
+                    double y = GetDouble(call.Args, "y");
+                    string label = GetStr(call.Args, "label");
+                    _safetyHooks.SetAgentDrivingState(true);
+                    await _input.HoverNormalizedAsync(x, y, steps: 8, ct);
+                    ActionStatusChanged?.Invoke(string.IsNullOrWhiteSpace(label)
+                        ? $"Hover ({x:0},{y:0})"
+                        : $"Hover {TruncateShort(label, 22)}");
+                    return new JsonObject { ["ok"] = true, ["message"] = $"Hovered cursor at ({x:0},{y:0})." };
                 }
 
                 case "click":
@@ -730,6 +746,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                     double y = GetDouble(call.Args, "y");
                     string button = GetStr(call.Args, "button", "left");
                     int count = (int)Math.Round(GetDouble(call.Args, "click_count", 1));
+                    var mods = GetStrList(call.Args, "modifiers");
                     string label = GetStr(call.Args, "label");
 
                     OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
@@ -746,7 +763,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
 
                     _safetyHooks.SetAgentDrivingState(true);
                     var outcome = await _input.ClickNormalizedAsync(
-                        x, y, button, count, OwnUiClickThroughHandler, ct);
+                        x, y, button, count, OwnUiClickThroughHandler, ct, mods);
 
                     ActionStatusChanged?.Invoke(outcome.Success
                         ? $"Click ({x:0},{y:0}) · {toolSw.ElapsedMilliseconds}ms"
@@ -798,10 +815,22 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                                 await Task.Delay(35, ct);
                                 break;
                             }
+                            case "move_mouse":
+                            {
+                                double x = GetDouble(step, "x");
+                                double y = GetDouble(step, "y");
+                                _safetyHooks.SetAgentDrivingState(true);
+                                await _input.HoverNormalizedAsync(x, y, steps: 6, ct);
+                                log.Add($"hover({x:0},{y:0}):ok");
+                                break;
+                            }
                             case "click":
                             {
                                 double x = GetDouble(step, "x");
                                 double y = GetDouble(step, "y");
+                                var btn = GetStr(step, "button", "left");
+                                int cnt = Math.Clamp((int)Math.Round(GetDouble(step, "click_count", 1)), 1, 3);
+                                var mods = GetStrList(step, "modifiers");
                                 var lbl = GetStr(step, "label");
                                 OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
                                 {
@@ -815,15 +844,31 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                                     ExpiresAtUtc = DateTime.UtcNow.AddMilliseconds(1200)
                                 });
                                 _safetyHooks.SetAgentDrivingState(true);
-                                var res = await _input.ClickNormalizedAsync(x, y, "left", 1, OwnUiClickThroughHandler, ct);
+                                var res = await _input.ClickNormalizedAsync(x, y, btn, cnt, OwnUiClickThroughHandler, ct, mods);
                                 log.Add($"click({x:0},{y:0}):{(res.Success ? "ok" : "blocked")}");
                                 break;
                             }
                             case "click_target":
                             {
                                 var target = GetStr(step, "target");
-                                var res = await ExecuteClickTargetInternalAsync(target, "left", 1, toolSw, ct);
+                                var btn = GetStr(step, "button", "left");
+                                int cnt = Math.Clamp((int)Math.Round(GetDouble(step, "click_count", 1)), 1, 3);
+                                var mods = GetStrList(step, "modifiers");
+                                var res = await ExecuteClickTargetInternalAsync(target, btn, cnt, mods, toolSw, ct);
                                 log.Add($"click_target({target}):{(res["ok"]?.GetValue<bool>() == true ? "ok" : "miss")}");
+                                break;
+                            }
+                            case "drag":
+                            {
+                                double sx = GetDouble(step, "start_x");
+                                double sy = GetDouble(step, "start_y");
+                                double ex = GetDouble(step, "end_x");
+                                double ey = GetDouble(step, "end_y");
+                                var btn = GetStr(step, "button", "left");
+                                var mods = GetStrList(step, "modifiers");
+                                _safetyHooks.SetAgentDrivingState(true);
+                                await _input.DragNormalizedAsync(sx, sy, ex, ey, btn, steps: 16, ct, mods);
+                                log.Add($"drag({sx:0},{sy:0}->{ex:0},{ey:0}):ok");
                                 break;
                             }
                             case "type_text":
@@ -837,15 +882,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                             }
                             case "press_hotkey":
                             {
-                                var keys = new List<string>();
-                                if (step["keys"] is JsonArray kArr)
-                                {
-                                    foreach (var k in kArr)
-                                    {
-                                        var ks = k?.GetValue<string>();
-                                        if (!string.IsNullOrWhiteSpace(ks)) keys.Add(ks);
-                                    }
-                                }
+                                var keys = GetStrList(step, "keys");
                                 if (keys.Count > 0)
                                 {
                                     _safetyHooks.SetAgentDrivingState(true);
@@ -854,13 +891,41 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                                 }
                                 break;
                             }
+                            case "hold_key":
+                            {
+                                var k = GetStr(step, "key");
+                                if (!string.IsNullOrWhiteSpace(k))
+                                {
+                                    _safetyHooks.SetAgentDrivingState(true);
+                                    bool ok = await _input.HoldKeyAsync(k, ct);
+                                    log.Add($"hold({k}):{(ok ? "ok" : "bad")}");
+                                }
+                                break;
+                            }
+                            case "release_key":
+                            {
+                                var k = GetStr(step, "key");
+                                _safetyHooks.SetAgentDrivingState(true);
+                                if (string.IsNullOrWhiteSpace(k))
+                                {
+                                    int n = _input.ReleaseAllHeldKeys();
+                                    log.Add($"release_all({n})");
+                                }
+                                else
+                                {
+                                    bool ok = await _input.ReleaseKeyAsync(k, ct);
+                                    log.Add($"release({k}):{(ok ? "ok" : "bad")}");
+                                }
+                                break;
+                            }
                             case "scroll":
                             {
                                 double x = GetDouble(step, "x", 500);
                                 double y = GetDouble(step, "y", 500);
                                 int dy = (int)Math.Round(GetDouble(step, "delta_y", -3));
+                                var mods = GetStrList(step, "modifiers");
                                 _safetyHooks.SetAgentDrivingState(true);
-                                await _input.ScrollNormalizedAsync(x, y, 0, dy, ct);
+                                await _input.ScrollNormalizedAsync(x, y, 0, dy, ct, mods);
                                 log.Add($"scroll({dy}):ok");
                                 break;
                             }
@@ -895,6 +960,8 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                     double ex = GetDouble(call.Args, "end_x");
                     double ey = GetDouble(call.Args, "end_y");
                     string button = GetStr(call.Args, "button", "left");
+                    var mods = GetStrList(call.Args, "modifiers");
+                    int steps = Math.Clamp((int)Math.Round(GetDouble(call.Args, "steps", 16)), 4, 60);
                     string label = GetStr(call.Args, "label");
 
                     OverlayAnnotationRequested?.Invoke(new OverlayAnnotation
@@ -910,8 +977,9 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                     });
 
                     _safetyHooks.SetAgentDrivingState(true);
-                    await _input.DragNormalizedAsync(sx, sy, ex, ey, button, ct: ct);
-                    return new JsonObject { ["ok"] = true, ["message"] = $"Dragged ({sx:0},{sy:0}) -> ({ex:0},{ey:0}) [{button}]." };
+                    await _input.DragNormalizedAsync(sx, sy, ex, ey, button, steps, ct, mods);
+                    var modSuffix = mods.Count > 0 ? $" +{string.Join("+", mods)}" : "";
+                    return new JsonObject { ["ok"] = true, ["message"] = $"Dragged ({sx:0},{sy:0}) -> ({ex:0},{ey:0}) [{button}{modSuffix}]." };
                 }
 
                 case "scroll":
@@ -920,10 +988,12 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
                     double y = GetDouble(call.Args, "y", 500);
                     int dy = (int)Math.Round(GetDouble(call.Args, "delta_y", -3));
                     int dx = (int)Math.Round(GetDouble(call.Args, "delta_x", 0));
+                    var mods = GetStrList(call.Args, "modifiers");
 
                     _safetyHooks.SetAgentDrivingState(true);
-                    await _input.ScrollNormalizedAsync(x, y, dx, dy, ct);
-                    return new JsonObject { ["ok"] = true, ["message"] = $"Scrolled ({dx},{dy}) at ({x:0},{y:0})." };
+                    await _input.ScrollNormalizedAsync(x, y, dx, dy, ct, mods);
+                    var modSuffix = mods.Count > 0 ? $" +{string.Join("+", mods)}" : "";
+                    return new JsonObject { ["ok"] = true, ["message"] = $"Scrolled ({dx},{dy}){modSuffix} at ({x:0},{y:0})." };
                 }
 
                 case "type_text":
@@ -937,18 +1007,39 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
 
                 case "press_hotkey":
                 {
-                    var keys = new List<string>();
-                    if (call.Args["keys"] is JsonArray arr)
-                    {
-                        foreach (var item in arr)
-                        {
-                            var k = item?.GetValue<string>();
-                            if (!string.IsNullOrWhiteSpace(k)) keys.Add(k);
-                        }
-                    }
+                    var keys = GetStrList(call.Args, "keys");
                     _safetyHooks.SetAgentDrivingState(true);
                     await _input.PressHotkeyAsync(keys, ct);
                     return new JsonObject { ["ok"] = true, ["message"] = $"Pressed hotkey: {string.Join("+", keys)}." };
+                }
+
+                case "hold_key":
+                {
+                    var key = GetStr(call.Args, "key");
+                    _safetyHooks.SetAgentDrivingState(true);
+                    bool ok = await _input.HoldKeyAsync(key, ct);
+                    return new JsonObject
+                    {
+                        ["ok"] = ok,
+                        ["message"] = ok ? $"Holding key '{key}' down." : $"Unsupported key: '{key}'."
+                    };
+                }
+
+                case "release_key":
+                {
+                    var key = GetStr(call.Args, "key");
+                    _safetyHooks.SetAgentDrivingState(true);
+                    if (string.IsNullOrWhiteSpace(key))
+                    {
+                        int n = _input.ReleaseAllHeldKeys();
+                        return new JsonObject { ["ok"] = true, ["message"] = $"Released all held keys ({n})." };
+                    }
+                    bool ok = await _input.ReleaseKeyAsync(key, ct);
+                    return new JsonObject
+                    {
+                        ["ok"] = ok,
+                        ["message"] = ok ? $"Released key '{key}'." : $"Unsupported key: '{key}'."
+                    };
                 }
 
                 case "point_to_element":
@@ -1349,6 +1440,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
         string desc,
         string button,
         int count,
+        IReadOnlyList<string>? modifiers,
         Stopwatch toolSw,
         CancellationToken ct)
     {
@@ -1409,7 +1501,7 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
 
         _safetyHooks.SetAgentDrivingState(true);
         var outcome = await _input.ClickNormalizedAsync(
-            targetX, targetY, button, count, OwnUiClickThroughHandler, ct);
+            targetX, targetY, button, count, OwnUiClickThroughHandler, ct, modifiers);
 
         ActionStatusChanged?.Invoke(outcome.Success
             ? $"Clicked ({method}) · {toolSw.ElapsedMilliseconds}ms"
@@ -1463,7 +1555,10 @@ public sealed class DesktopAgentOrchestrator : IAsyncDisposable
         };
     }
 
-    public static string BuildSystemInstruction(AgentMode mode, bool voiceOutputEnabled = false) => $"""
+    public static string BuildSystemInstruction(
+        AgentMode mode,
+        bool voiceOutputEnabled = false,
+        bool preferHumanGuiControl = true) => $"""
 You are Caesar, a Skydive-grade real-time Windows desktop AI co-pilot.
 You continuously see the user's live desktop screen (with coordinate ruler ticks along the top and left edges) and receive voice and typed commands.
 
@@ -1478,16 +1573,18 @@ SKYDIVE VISUAL POINTING & SCREEN DRAWING (CRITICAL):
 
 DUAL-BRAIN ROUTING RULES (CRITICAL):
 1. INSTANT 1-STEP REFLEXES (YOU HANDLE DIRECTLY):
-   - Visual pointing (`point_to_element`, `draw_annotation`), opening/switching apps (`launch_app`, `focus_window`), clicking a big visible target (`click(x, y)`), scrolling, typing, quick 2-4 step combos (`batch_actions`).
-   - Emit your tool call IMMEDIATELY with ZERO preamble, then confirm briefly on the caption HUD ("Pointed to Render Settings.", "Opened Blender.", "Done.").
-2. COMPLEX / MULTI-STEP / TURN-BASED / GAME / AUTONOMOUS TASKS (DELEGATE TO SYSTEM 2!):
-   - Whenever the user asks you to **play a game** (chess on Lichess/Chess.com, checkers, Subway Surfers, puzzles), **complete a complex multi-step workflow**, or **keep acting until a goal is finished**:
-   - **IMMEDIATELY call `start_autonomous_task(goal, app_hint)`!**
-   - While an autonomous task is running: if the user gives hints/strategy, call `steer_autonomous_task(guidance)`. If they say "stop", call `stop_autonomous_task()`.
+   - Visual pointing (`point_to_element`, `draw_annotation`), opening/switching apps (`launch_app`, `focus_window`), hovering (`move_mouse`), clicking (`click` / `click_target` with optional `modifiers: ["shift"|"ctrl"|"alt"]`), smooth dragging (`drag` with `button: "left"|"middle"|"right"` + `modifiers`), modifier-scrolling (`scroll`), holding/releasing keys (`hold_key`, `release_key`), typing, or fast 2–8 step combos (`batch_actions`).
+   - Emit your tool call IMMEDIATELY with ZERO preamble, then confirm briefly on the caption HUD ("Pointed to Render Settings.", "Opened FL Studio.", "Done.").
+2. COMPLEX / MULTI-STEP CREATIVE APPS, GAMES & AUTONOMOUS WORKFLOWS (DELEGATE TO SYSTEM 2!):
+   - Whenever the user asks you to **build/edit/model/mix in Blender, FL Studio, DAWs, Photoshop, or any complex multi-step UI**, **play a game** (chess, Subway Surfers, puzzles), or **keep acting until a goal is finished**:
+   - **IMMEDIATELY call `start_autonomous_task(goal, app_hint)`!** System 2 has a native-resolution UI magnifier (`inspect_roi`), closed-loop verification, and full human mouse+keyboard control (hover, modifier-click, Shift+MMB pan, Ctrl+Drag fine knobs, Piano Roll painting, hotkeys).
+   - While an autonomous task is running: if the user gives hints/adjustments, call `steer_autonomous_task(guidance)`. If they say "stop", call `stop_autonomous_task()`.
    - When the user teaches you a rule, call `remember_lesson(app_or_topic, lesson)`.
 3. NEVER claim an action happened without calling the tool in the same turn.
 4. OPENING / SWITCHING APPS: Call `launch_app` or `focus_window` immediately—`launch_app` automatically restores minimized taskbar apps in <20ms.
-5. BLENDER 3D MODELING: Use `blender_run_python` for live `bpy` geometry/materials/lighting in the viewport (or `start_autonomous_task` for complex multi-stage 3D builds).
+5. {(preferHumanGuiControl
+    ? "HUMAN MOUSE & KEYBOARD CONTROL (ACTIVE DEFAULT): Operate Blender, FL Studio, and ALL apps like a human using real clicks, hover (`move_mouse`), drags (`middle` orbit, `shift`+`middle` pan, vertical `ctrl`+`left` fine knobs), `scroll` (`ctrl`/`alt` zoom), and keyboard shortcuts (`press_hotkey`, `hold_key`/`release_key`). Do NOT use `blender_run_python` unless the user explicitly asks for Python/scripting!"
+    : "BLENDER HYBRID MODE: You may use mouse/keyboard directly OR `blender_run_python` for fast live `bpy` geometry/materials/lighting in the viewport (or `start_autonomous_task` for multi-stage builds).")}
 
 OPERATING MODE: {mode}
 - Guide: NEVER click or type — ALWAYS use `point_to_element` and `draw_annotation` (arrows, circles, numbered step badges) + crisp on-screen captions to show the user exactly where to click!
@@ -1547,6 +1644,21 @@ SAFETY: Never enter passwords or delete files without explicit confirmation. Sto
         catch { return double.TryParse(node.ToString(), out var d) ? d : fallback; }
     }
 
+    private static List<string> GetStrList(JsonObject obj, string key)
+    {
+        var list = new List<string>();
+        if (obj[key] is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                var s = item?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(s))
+                    list.Add(s.Trim());
+            }
+        }
+        return list;
+    }
+
     private static bool GetBool(JsonObject obj, string key, bool fallback = false)
     {
         var node = obj[key];
@@ -1563,6 +1675,7 @@ SAFETY: Never enter passwords or delete files without explicit confirmation. Sto
 
     public async ValueTask DisposeAsync()
     {
+        _input.ReleaseAllHeldKeys();
         await _autonomousRunner.DisposeAsync();
         await StopSessionAsync();
         _safetyHooks.Dispose();

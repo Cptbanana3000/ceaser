@@ -114,6 +114,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         if (_isRunning)
         {
             _isRunning = false;
+            _input.ReleaseAllHeldKeys();
             _safetyHooks.SetAgentDrivingState(false);
             TaskStateChanged?.Invoke(false, string.Empty);
             CaesarLogger.Info($"AutonomousTaskRunner stopped: {reason}");
@@ -159,7 +160,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
         foreach (var a in actions)
         {
-            if (a.Type is "launch_app" or "focus_window" or "press_hotkey" or "type_text" or "scroll" or "click_target")
+            if (a.Type is "launch_app" or "focus_window" or "press_hotkey" or "type_text" or "scroll" or "click_target" or "move_mouse" or "hold_key" or "release_key")
                 return false;
 
             if (a.Type == "click")
@@ -184,6 +185,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         var activeGuidance = new List<string>();
         var activeGrids = new Dictionary<string, LearnedGridCalibration>(StringComparer.OrdinalIgnoreCase);
         NormalizedRect? watchRoi = null;
+        NormalizedRect? inspectRoi = null;
         LearnedGridCalibration? primaryGrid = null;
 
         int stepNum = 0;
@@ -224,6 +226,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
             {
                 if (IsPausedByHumanProvider?.Invoke() == true)
                 {
+                    _input.ReleaseAllHeldKeys();
                     StatusUpdated?.Invoke("Auto · Paused (Human Override)");
                     await Task.Delay(350, ct);
                     continue;
@@ -264,9 +267,11 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     : $"Auto #{stepNum} · Thinking ({thinkingLevel})...");
 
                 // 1) OBSERVE (reuse screenshot immediately after pure-computation run_python step!)
+                var obsForegroundHwnd = Win32Api.GetForegroundWindow();
                 var obs = reusableObs ?? _screenCapture.CapturePlannerObservation(
                     activeGrid: primaryGrid,
-                    watchRoi: watchRoi);
+                    watchRoi: watchRoi,
+                    inspectRoi: inspectRoi);
                 reusableObs = null;
 
                 var secondaryJpeg = pendingReplayJpeg ?? obs.CroppedGridJpeg;
@@ -288,7 +293,9 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     secondaryJpeg,
                     thinkingLevel,
                     ct,
-                    secondaryCaption);
+                    secondaryCaption,
+                    settings.PreferHumanGuiControl,
+                    inspectRoi);
                 planSw.Stop();
 
                 if (!plan.ParseOk)
@@ -315,7 +322,20 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 LogMessage?.Invoke(TranscriptSource.Tool,
                     $"[AUTO #{stepNum} · {thinkingLevel} · {planSw.ElapsedMilliseconds}ms] {plan.Observation}");
 
-                // 2) APPLY CALIBRATION / WATCH ROI / MID-RUN SELF-LEARNING LESSONS
+                // 2) APPLY CALIBRATION / INSPECT MAGNIFIER / WATCH ROI / MID-RUN SELF-LEARNING LESSONS
+                bool inspectRoiUpdated = false;
+                if (plan.ClearInspectRoi)
+                {
+                    inspectRoi = null;
+                }
+                else if (plan.InspectRoi is { IsValid: true })
+                {
+                    inspectRoi = plan.InspectRoi.Clamp();
+                    inspectRoiUpdated = true;
+                    LogMessage?.Invoke(TranscriptSource.System,
+                        $"[MAGNIFY ROI] ({inspectRoi.Left:0},{inspectRoi.Top:0})-({inspectRoi.Right:0},{inspectRoi.Bottom:0})");
+                }
+
                 if (plan.CalibrateGrid is not null && plan.CalibrateGrid.Bounds.IsValid)
                 {
                     activeGrids[plan.CalibrateGrid.Name] = plan.CalibrateGrid;
@@ -385,6 +405,13 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     {
                         history.Add($"Step {stepNum}: Watched 45s heartbeat with no ROI change; re-checking state.");
                     }
+                    continue;
+                }
+
+                // Pure-magnify fast-path: planner requested a closer look via inspect_roi before acting!
+                if (inspectRoiUpdated && plan.Actions.Count == 0)
+                {
+                    history.Add($"Step {stepNum}: Magnified ROI ({inspectRoi!.Left:0},{inspectRoi.Top:0})-({inspectRoi.Right:0},{inspectRoi.Bottom:0}) -> native-res Image 2 attached next.");
                     continue;
                 }
 
@@ -532,7 +559,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
                 consecutivePythonCalls = 0;
 
-                // 5) ACT + SMART CLOSED-LOOP VERIFICATION (ROI vs Full-Screen!)
+                // 5) ACT + SKYDIVE ACTION FRESHNESS CHECK + SMART CLOSED-LOOP VERIFICATION (ROI vs Full-Screen!)
                 var mode = ModeProvider?.Invoke() ?? AgentMode.Drive;
                 if (mode is AgentMode.Guide or AgentMode.DryRun)
                 {
@@ -542,7 +569,28 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     continue;
                 }
 
-                var tightRoi = watchRoi ?? primaryGrid?.Bounds;
+                // Skydive freshness guard: if the user switched active external windows while the planner was thinking
+                // and the plan didn't start with launch_app/focus_window, reject stale clicks cleanly and re-observe!
+                if (plan.Actions.Count > 0 && plan.Actions[0].Type is not ("launch_app" or "focus_window" or "wait"))
+                {
+                    var nowFg = Win32Api.GetForegroundWindow();
+                    if (obsForegroundHwnd != IntPtr.Zero && nowFg != IntPtr.Zero && nowFg != obsForegroundHwnd)
+                    {
+                        Win32Api.GetWindowThreadProcessId(nowFg, out uint nowPid);
+                        if (nowPid != (uint)Environment.ProcessId)
+                        {
+                            var switchedTitle = Win32Api.GetWindowTitle(nowFg);
+                            history.Add($"Step {stepNum}: STALE_WINDOW_CHANGED — active window switched to '{switchedTitle}' during planning; skipped stale actions and re-observing.");
+                            LogMessage?.Invoke(TranscriptSource.System, $"[FRESHNESS] Active window changed to '{switchedTitle}' — re-observing.");
+                            continue;
+                        }
+                    }
+                }
+
+                bool nonVisualPrepOnly = plan.Actions.Count > 0
+                    && plan.Actions.All(a => a.Type is "move_mouse" or "hold_key" or "release_key" or "wait");
+
+                var tightRoi = inspectRoi ?? watchRoi ?? primaryGrid?.Bounds;
                 bool verifyInRoi = ShouldVerifyInsideRoi(plan.Actions, tightRoi);
                 var verifyRegion = verifyInRoi ? tightRoi : null;
                 var beforeLuma = _screenCapture.CaptureRegionLuma(verifyRegion);
@@ -550,9 +598,9 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                 var (execSummary, anyMutated, execFailed) = await ExecutePlannedActionsAsync(
                     plan.Actions, activeGrids, settings, stepNum, ct);
 
-                if (!anyMutated)
+                if (!anyMutated || nonVisualPrepOnly)
                 {
-                    history.Add($"Step {stepNum}: {execSummary}");
+                    history.Add($"Step {stepNum}: Executed [{execSummary}] (hover/key-state updated).");
                     continue;
                 }
 
@@ -623,6 +671,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
         }
         finally
         {
+            _input.ReleaseAllHeldKeys();
             _safetyHooks.SetAgentDrivingState(false);
 
             // Automatic Post-Task Self-Learning Reflection whenever a meaningful run (>= 4 steps) finishes!
@@ -761,13 +810,23 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     break;
                 }
 
+                case "move_mouse":
+                {
+                    anyMutated = true;
+                    _safetyHooks.SetAgentDrivingState(true);
+                    await _input.HoverNormalizedAsync(a.X, a.Y, steps: 8, ct);
+                    log.Add($"hover({a.X:0},{a.Y:0})");
+                    break;
+                }
+
                 case "click":
                 {
                     anyMutated = true;
                     EmitClickPulse(a.X, a.Y, a.Label);
                     _safetyHooks.SetAgentDrivingState(true);
-                    var res = await _input.ClickNormalizedAsync(a.X, a.Y, a.Button, a.ClickCount, OwnUiClickThroughHandler, ct);
-                    log.Add($"click({a.X:0},{a.Y:0}):{(res.Success ? "ok" : "blocked")}");
+                    var res = await _input.ClickNormalizedAsync(a.X, a.Y, a.Button, a.ClickCount, OwnUiClickThroughHandler, ct, a.Modifiers);
+                    var modSuffix = a.Modifiers.Count > 0 ? $"+{string.Join("+", a.Modifiers)}" : "";
+                    log.Add($"click({a.X:0},{a.Y:0},{a.Button}{modSuffix}):{(res.Success ? "ok" : "blocked")}");
                     if (!res.Success) failed = true;
                     break;
                 }
@@ -800,7 +859,7 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
 
                     EmitClickPulse(tx, ty, a.Target);
                     _safetyHooks.SetAgentDrivingState(true);
-                    var res = await _input.ClickNormalizedAsync(tx, ty, a.Button, a.ClickCount, OwnUiClickThroughHandler, ct);
+                    var res = await _input.ClickNormalizedAsync(tx, ty, a.Button, a.ClickCount, OwnUiClickThroughHandler, ct, a.Modifiers);
                     log.Add($"click_target({a.Target}):{(res.Success ? "ok" : "blocked")}");
                     if (!res.Success) failed = true;
                     break;
@@ -821,8 +880,9 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                         ExpiresAtUtc = DateTime.UtcNow.AddMilliseconds(1600)
                     });
                     _safetyHooks.SetAgentDrivingState(true);
-                    await _input.DragNormalizedAsync(a.StartX, a.StartY, a.EndX, a.EndY, a.Button, ct: ct);
-                    log.Add($"drag({a.StartX:0},{a.StartY:0}->{a.EndX:0},{a.EndY:0})");
+                    await _input.DragNormalizedAsync(a.StartX, a.StartY, a.EndX, a.EndY, a.Button, a.Steps, ct, a.Modifiers);
+                    var modSuffix = a.Modifiers.Count > 0 ? $"+{string.Join("+", a.Modifiers)}" : "";
+                    log.Add($"drag({a.StartX:0},{a.StartY:0}->{a.EndX:0},{a.EndY:0},{a.Button}{modSuffix})");
                     break;
                 }
 
@@ -847,12 +907,43 @@ public sealed class AutonomousTaskRunner : IAsyncDisposable
                     break;
                 }
 
+                case "hold_key":
+                {
+                    if (!string.IsNullOrWhiteSpace(a.Key))
+                    {
+                        anyMutated = true;
+                        _safetyHooks.SetAgentDrivingState(true);
+                        bool ok = await _input.HoldKeyAsync(a.Key, ct);
+                        log.Add($"hold({a.Key}):{(ok ? "ok" : "bad")}");
+                        if (!ok) failed = true;
+                    }
+                    break;
+                }
+
+                case "release_key":
+                {
+                    anyMutated = true;
+                    _safetyHooks.SetAgentDrivingState(true);
+                    if (string.IsNullOrWhiteSpace(a.Key))
+                    {
+                        int n = _input.ReleaseAllHeldKeys();
+                        log.Add($"release_all({n})");
+                    }
+                    else
+                    {
+                        bool ok = await _input.ReleaseKeyAsync(a.Key, ct);
+                        log.Add($"release({a.Key}):{(ok ? "ok" : "bad")}");
+                    }
+                    break;
+                }
+
                 case "scroll":
                 {
                     anyMutated = true;
                     _safetyHooks.SetAgentDrivingState(true);
-                    await _input.ScrollNormalizedAsync(a.X > 0 ? a.X : 500, a.Y > 0 ? a.Y : 500, 0, a.DeltaY, ct);
-                    log.Add($"scroll({a.DeltaY})");
+                    await _input.ScrollNormalizedAsync(a.X > 0 ? a.X : 500, a.Y > 0 ? a.Y : 500, a.DeltaX, a.DeltaY, ct, a.Modifiers);
+                    var modSuffix = a.Modifiers.Count > 0 ? $"+{string.Join("+", a.Modifiers)}" : "";
+                    log.Add($"scroll({a.DeltaX},{a.DeltaY}{modSuffix})");
                     break;
                 }
 

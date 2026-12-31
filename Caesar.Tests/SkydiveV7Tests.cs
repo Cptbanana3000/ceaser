@@ -210,4 +210,103 @@ public class SkydiveV7Tests
             await orchestrator.DisposeAsync();
         Assert.Null(captured);
     }
+
+    [Fact]
+    public void HumanGuiControlTools_AreDeclaredWithHoverModifiersAndKeyHold()
+    {
+        var tools = ToolRegistry.BuildToolsPayload(useNonBlockingBehavior: true);
+        var decls = tools[0]!["functionDeclarations"]!.AsArray();
+        var names = decls.Select(d => d!["name"]!.GetValue<string>()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        Assert.Contains("move_mouse", names);
+        Assert.Contains("hold_key", names);
+        Assert.Contains("release_key", names);
+
+        foreach (var toolName in new[] { "click", "click_target", "drag", "scroll" })
+        {
+            var decl = decls.First(d => d!["name"]!.GetValue<string>() == toolName)!;
+            var props = decl["parameters"]!["properties"]!.AsObject();
+            Assert.True(props.ContainsKey("modifiers"), $"{toolName} should expose modifiers parameter");
+        }
+
+        // Verify InputController modifier parsing handles Shift+MMB pan / Alt+Click / Ctrl+Scroll
+        var vks = Caesar.App.Native.InputController.ParseModifierVirtualKeys(new[] { "shift", "ctrl", "alt", "shift" });
+        Assert.Equal(3, vks.Count);
+        Assert.Contains((ushort)0x10, vks);
+        Assert.Contains((ushort)0x11, vks);
+        Assert.Contains((ushort)0x12, vks);
+    }
+
+    [Fact]
+    public void AutonomousPlanner_ParsesInspectRoiHoverModifiersAndKeyHoldActions()
+    {
+        var sampleJson = """
+        {
+          "candidates": [{
+            "content": {
+              "parts": [{
+                "text": "{\"observation\":\"FL Studio Channel Rack open\",\"threat_check\":\"Safe\",\"complexity\":\"normal\",\"status\":\"acting\",\"inspect_roi\":{\"left\":180,\"top\":140,\"right\":640,\"bottom\":520},\"actions\":[{\"type\":\"move_mouse\",\"x\":320,\"y\":210,\"label\":\"Hover step\"},{\"type\":\"drag\",\"start_x\":400,\"start_y\":300,\"end_x\":400,\"end_y\":240,\"button\":\"left\",\"modifiers\":[\"ctrl\"],\"steps\":24,\"label\":\"Fine knob turn\"},{\"type\":\"drag\",\"start_x\":500,\"start_y\":500,\"end_x\":620,\"end_y\":480,\"button\":\"middle\",\"modifiers\":[\"shift\"],\"label\":\"Blender pan\"},{\"type\":\"scroll\",\"x\":500,\"y\":400,\"delta_y\":4,\"modifiers\":[\"ctrl\"]},{\"type\":\"hold_key\",\"key\":\"shift\"},{\"type\":\"release_key\",\"key\":\"shift\"}]}"
+              }]
+            }
+          }]
+        }
+        """;
+
+        var plan = AutonomousPlannerClient.ParsePlanResponse(sampleJson);
+        Assert.True(plan.ParseOk);
+        Assert.NotNull(plan.InspectRoi);
+        Assert.Equal(180, plan.InspectRoi!.Left);
+        Assert.Equal(640, plan.InspectRoi.Right);
+        Assert.Equal(6, plan.Actions.Count);
+        Assert.Equal("move_mouse", plan.Actions[0].Type);
+        Assert.Equal("drag", plan.Actions[1].Type);
+        Assert.Equal(24, plan.Actions[1].Steps);
+        Assert.Contains("ctrl", plan.Actions[1].Modifiers);
+        Assert.Equal("middle", plan.Actions[2].Button);
+        Assert.Contains("shift", plan.Actions[2].Modifiers);
+        Assert.Equal("scroll", plan.Actions[3].Type);
+        Assert.Contains("ctrl", plan.Actions[3].Modifiers);
+        Assert.Equal("hold_key", plan.Actions[4].Type);
+        Assert.Equal("shift", plan.Actions[4].Key);
+        Assert.Equal("release_key", plan.Actions[5].Type);
+
+        // Verify Human GUI mode injects explicit HUMAN MOUSE & KEYBOARD ONLY directive
+        var payload = AutonomousPlannerClient.BuildPlanRequestPayload(
+            "gemini-4-hydrogen",
+            "Make a kick pattern in FL Studio",
+            "FL Studio 2024",
+            null,
+            Array.Empty<string>(),
+            Array.Empty<string>(),
+            null,
+            new byte[] { 1, 2, 3 },
+            new byte[] { 4, 5, 6 },
+            "LOW",
+            preferHumanGuiControl: true,
+            activeInspectRoi: plan.InspectRoi);
+        var text = payload["contents"]![0]!["parts"]![2]!["text"]!.GetValue<string>();
+        Assert.Contains("HUMAN MOUSE & KEYBOARD ONLY", text);
+        Assert.Contains("ACTIVE MAGNIFIER ROI", text);
+    }
+
+    [Fact]
+    public void ScreenCapture_InspectRoiProducesNativeMagnifiedCropWithGlobalRuler()
+    {
+        var capture = new Caesar.App.Native.ScreenCaptureService();
+        var roi = new NormalizedRect(200, 150, 560, 480);
+        var obs = capture.CapturePlannerObservation(inspectRoi: roi);
+
+        Assert.NotNull(obs.FullDesktopJpeg);
+        Assert.True(obs.FullDesktopJpeg.Length > 200);
+        Assert.NotNull(obs.CroppedGridJpeg);
+        Assert.True(obs.CroppedGridJpeg!.Length > 200);
+        Assert.Equal(25, Caesar.App.Native.ScreenCaptureService.ChooseRulerStep(200));
+        Assert.Equal(50, Caesar.App.Native.ScreenCaptureService.ChooseRulerStep(360));
+
+        // Verify default PreferHumanGuiControl is true
+        var settings = new AppSettings();
+        Assert.True(settings.PreferHumanGuiControl);
+        var sysPrompt = DesktopAgentOrchestrator.BuildSystemInstruction(AgentMode.Drive, voiceOutputEnabled: false, preferHumanGuiControl: true);
+        Assert.Contains("HUMAN MOUSE & KEYBOARD CONTROL", sysPrompt);
+    }
 }

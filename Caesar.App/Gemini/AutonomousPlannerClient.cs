@@ -8,7 +8,7 @@ namespace Caesar.App.Gemini;
 
 public sealed class PlannedAction
 {
-    public string Type { get; set; } = string.Empty; // grid_click | click | click_target | drag | type_text | press_hotkey | scroll | wait | launch_app | focus_window | blender_run_python
+    public string Type { get; set; } = string.Empty; // grid_click | move_mouse | click | click_target | drag | type_text | press_hotkey | hold_key | release_key | scroll | wait | launch_app | focus_window | blender_run_python | run_python | run_realtime_reflex
     public string Grid { get; set; } = string.Empty;
     public string Cell { get; set; } = string.Empty;
     public double X { get; set; }
@@ -19,10 +19,14 @@ public sealed class PlannedAction
     public double EndY { get; set; }
     public string Button { get; set; } = "left";
     public int ClickCount { get; set; } = 1;
+    public List<string> Modifiers { get; set; } = new();
+    public int Steps { get; set; } = 16;
+    public string Key { get; set; } = string.Empty;
     public string Target { get; set; } = string.Empty;
     public string Text { get; set; } = string.Empty;
     public bool PressEnter { get; set; }
     public List<string> Keys { get; set; } = new();
+    public int DeltaX { get; set; }
     public int DeltaY { get; set; }
     public int Milliseconds { get; set; } = 300;
     public string Code { get; set; } = string.Empty;
@@ -41,6 +45,8 @@ public sealed class AutonomousPlan
     public string Status { get; set; } = "acting"; // acting | waiting_for_change | completed | stuck
     public bool WaitForChangeAfter { get; set; }
     public NormalizedRect? WatchRoi { get; set; }
+    public NormalizedRect? InspectRoi { get; set; }
+    public bool ClearInspectRoi { get; set; }
     public LearnedGridCalibration? CalibrateGrid { get; set; }
     public List<PlannedAction> Actions { get; set; } = new();
     public string ExpectedChange { get; set; } = string.Empty;
@@ -100,7 +106,9 @@ public sealed class AutonomousPlannerClient : IDisposable
         byte[] fullDesktopJpeg,
         byte[]? croppedGridJpeg,
         string thinkingLevel = "LOW",
-        string? secondaryImageCaption = null)
+        string? secondaryImageCaption = null,
+        bool preferHumanGuiControl = true,
+        NormalizedRect? activeInspectRoi = null)
     {
         var model = string.IsNullOrWhiteSpace(plannerModel) ? "gemini-4-hydrogen" : plannerModel.Trim();
         var normThinking = thinkingLevel.Trim().ToUpperInvariant() switch
@@ -113,6 +121,15 @@ public sealed class AutonomousPlannerClient : IDisposable
         var userText = new StringBuilder();
         userText.AppendLine($"GOAL: {goal}");
         userText.AppendLine($"ACTIVE WINDOW: {activeWindowInfo}");
+        userText.AppendLine(preferHumanGuiControl
+            ? "CONTROL MODE: HUMAN MOUSE & KEYBOARD ONLY (operate Blender, FL Studio, and all apps using clicks, move_mouse hover, drags with modifiers, scrolls, and keyboard shortcuts like a human — do NOT emit blender_run_python unless the GOAL explicitly requests Python/scripts!)."
+            : "CONTROL MODE: HYBRID (mouse/keyboard GUI + optional blender_run_python when helpful).");
+
+        if (activeInspectRoi is { IsValid: true })
+        {
+            userText.AppendLine(
+                $"ACTIVE MAGNIFIER ROI (Image 2): ({activeInspectRoi.Left:0},{activeInspectRoi.Top:0})-({activeInspectRoi.Right:0},{activeInspectRoi.Bottom:0}) — use global coordinates stamped on Image 2's emerald ruler! Set \"clear_inspect_roi\": true or send a new \"inspect_roi\" to move the magnifier.");
+        }
 
         if (activeGrid is not null)
         {
@@ -148,11 +165,15 @@ public sealed class AutonomousPlannerClient : IDisposable
         {
             userText.AppendLine(secondaryImageCaption);
         }
+        else if (croppedGridJpeg is not null && activeInspectRoi is { IsValid: true })
+        {
+            userText.AppendLine("IMAGES ATTACHED: Image 1 = full desktop (0..1000 orange grid; emerald box = magnified region). Image 2 = NATIVE-RESOLUTION MAGNIFIED CROP of your inspect_roi with exact GLOBAL 0..1000 emerald coordinate ruler ticks! Read coordinates directly off Image 2's emerald ruler to click tiny buttons, FL Studio knobs/steps, or Blender icons with pixel precision.");
+        }
         else
         {
             userText.AppendLine(croppedGridJpeg is not null
                 ? "IMAGES ATTACHED: Image 1 = full desktop (0..1000 orange coordinate grid; green box = calibrated grid). Image 2 = native-resolution close-up of the calibrated grid with green cell borders & cell labels. Verify green grid alignment! If green lines are misaligned with actual squares/cells, include an updated 'calibrate_grid' in your JSON."
-                : "IMAGE ATTACHED: Full desktop with 0..1000 orange coordinate grid (0,0 top-left; 1000,1000 bottom-right). If the task involves a grid/board (chess, checkers, Minesweeper, spreadsheet, etc.), include 'calibrate_grid' with exact outer bounds of the playable grid so Caesar can overlay cell labels and click sub-pixel centers accurately!");
+                : "IMAGE ATTACHED: Full desktop with 0..1000 orange coordinate grid (0,0 top-left; 1000,1000 bottom-right). For dense UIs (FL Studio Channel Rack/Piano Roll/Mixer, Blender Properties/Outliner/Shader Nodes), set 'inspect_roi' to get a native-resolution magnified crop with exact global coordinates! For board/grid games, include 'calibrate_grid'.");
         }
 
         var parts = new JsonArray
@@ -227,14 +248,17 @@ public sealed class AutonomousPlannerClient : IDisposable
         byte[]? croppedGridJpeg,
         string thinkingLevel = "LOW",
         CancellationToken ct = default,
-        string? secondaryImageCaption = null)
+        string? secondaryImageCaption = null,
+        bool preferHumanGuiControl = true,
+        NormalizedRect? activeInspectRoi = null)
     {
         var model = string.IsNullOrWhiteSpace(plannerModel) ? "gemini-4-hydrogen" : plannerModel.Trim();
         var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey.Trim())}";
 
         var payload = BuildPlanRequestPayload(
             model, goal, activeWindowInfo, memoryContext, recentHistory, userGuidance,
-            activeGrid, fullDesktopJpeg, croppedGridJpeg, thinkingLevel, secondaryImageCaption);
+            activeGrid, fullDesktopJpeg, croppedGridJpeg, thinkingLevel, secondaryImageCaption,
+            preferHumanGuiControl, activeInspectRoi);
 
         using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
         using var resp = await _http.PostAsync(url, content, ct);
@@ -312,6 +336,18 @@ public sealed class AutonomousPlannerClient : IDisposable
                     plan.WatchRoi = rect.Clamp();
             }
 
+            if (obj["inspect_roi"] is JsonObject inspectObj)
+            {
+                var rect = new NormalizedRect(
+                    GetDouble(inspectObj, "left"),
+                    GetDouble(inspectObj, "top"),
+                    GetDouble(inspectObj, "right"),
+                    GetDouble(inspectObj, "bottom"));
+                if (rect.IsValid)
+                    plan.InspectRoi = rect.Clamp();
+            }
+            plan.ClearInspectRoi = GetBool(obj, "clear_inspect_roi", false);
+
             if (obj["calibrate_grid"] is JsonObject gridObj)
             {
                 var rect = new NormalizedRect(
@@ -360,9 +396,12 @@ public sealed class AutonomousPlannerClient : IDisposable
                         EndY = GetDouble(a, "end_y"),
                         Button = GetStr(a, "button", "left"),
                         ClickCount = Math.Clamp((int)Math.Round(GetDouble(a, "click_count", 1)), 1, 3),
+                        Steps = Math.Clamp((int)Math.Round(GetDouble(a, "steps", 16)), 4, 60),
+                        Key = GetStr(a, "key"),
                         Target = GetStr(a, "target"),
                         Text = GetStr(a, "text"),
                         PressEnter = GetBool(a, "press_enter", false),
+                        DeltaX = (int)Math.Round(GetDouble(a, "delta_x", 0)),
                         DeltaY = (int)Math.Round(GetDouble(a, "delta_y", -3)),
                         Milliseconds = Math.Clamp((int)Math.Round(GetDouble(a, "milliseconds", 300)), 40, 3000),
                         Code = GetStr(a, "code"),
@@ -370,6 +409,15 @@ public sealed class AutonomousPlannerClient : IDisposable
                         DurationSec = Math.Clamp((int)Math.Round(GetDouble(a, "duration_sec", 18)), 2, 60),
                         Label = GetStr(a, "label")
                     };
+
+                    if (a["modifiers"] is JsonArray modArr)
+                    {
+                        foreach (var m in modArr)
+                        {
+                            var ms = m?.GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(ms)) act.Modifiers.Add(ms.Trim());
+                        }
+                    }
 
                     if (a["keys"] is JsonArray kArr)
                     {
@@ -540,6 +588,8 @@ OUTPUT FORMAT (STRICT JSON ONLY — NO MARKDOWN):
   "status": "acting" | "waiting_for_change" | "completed" | "stuck",
   "wait_for_change_after": true | false,
   "watch_roi": { "left": 0..1000, "top": 0..1000, "right": 0..1000, "bottom": 0..1000 },
+  "inspect_roi": { "left": 0..1000, "top": 0..1000, "right": 0..1000, "bottom": 0..1000 },
+  "clear_inspect_roi": false,
   "calibrate_grid": { "name": "chessboard", "cols": 8, "rows": 8, "left": 0..1000, "top": 0..1000, "right": 0..1000, "bottom": 0..1000, "flipped": false },
   "actions": [
     { "type": "grid_click", "grid": "chessboard", "cell": "e2", "label": "Select e2" },
@@ -552,20 +602,37 @@ OUTPUT FORMAT (STRICT JSON ONLY — NO MARKDOWN):
 
 SUPPORTED ACTION TYPES:
 - `grid_click`: { "type": "grid_click", "grid": "<name>", "cell": "<e4 or C3R5 or 3,5>", "label": "..." } — EXACT sub-pixel center click on a calibrated grid!
-- `click`: { "type": "click", "x": 0..1000, "y": 0..1000, "button": "left|right|middle", "click_count": 1, "label": "..." }
-- `click_target`: { "type": "click_target", "target": "visible label/description" }
-- `drag`: { "type": "drag", "start_x": .., "start_y": .., "end_x": .., "end_y": .., "button": "left", "label": "..." }
+- `move_mouse`: { "type": "move_mouse", "x": 0..1000, "y": 0..1000, "label": "..." } — Smooth human cursor hover WITHOUT clicking (Blender cascading menus, Loop Cut Ctrl+R edge preview, interactive G/R/S drag, FL Studio hover).
+- `click`: { "type": "click", "x": 0..1000, "y": 0..1000, "button": "left|right|middle", "click_count": 1, "modifiers": ["shift"|"ctrl"|"alt"], "label": "..." }
+- `click_target`: { "type": "click_target", "target": "visible label/description", "button": "left|right", "modifiers": ["alt"] }
+- `drag`: { "type": "drag", "start_x": .., "start_y": .., "end_x": .., "end_y": .., "button": "left|right|middle", "modifiers": ["shift"|"ctrl"|"alt"], "steps": 16, "label": "..." }
 - `type_text`: { "type": "type_text", "text": "...", "press_enter": true|false }
 - `press_hotkey`: { "type": "press_hotkey", "keys": ["ctrl","l"] }
-- `scroll`: { "type": "scroll", "x": 500, "y": 500, "delta_y": -4 }
+- `hold_key`: { "type": "hold_key", "key": "shift|ctrl|alt|space|w" } — Physically holds a key across actions; always release with `release_key`.
+- `release_key`: { "type": "release_key", "key": "" } — Releases specified key (or omit/empty to release ALL held keys).
+- `scroll`: { "type": "scroll", "x": 500, "y": 500, "delta_y": -4, "delta_x": 0, "modifiers": ["ctrl"|"alt"|"shift"] }
 - `wait`: { "type": "wait", "milliseconds": 400 }
 - `launch_app`: { "type": "launch_app", "target": "brave" }
-- `focus_window`: { "type": "focus_window", "target": "lichess" }
-- `blender_run_python`: { "type": "blender_run_python", "code": "import bpy...", "label": "..." }
+- `focus_window`: { "type": "focus_window", "target": "fl studio" }
+- `blender_run_python`: { "type": "blender_run_python", "code": "import bpy...", "label": "..." } — ONLY when CONTROL MODE allows it or user explicitly asked for Python scripts!
 - `run_python`: { "type": "run_python", "code": "print(...)", "label": "Verify calculation/tactics" } — Runs fast (<400ms) local Python 3 computation in a safe sandbox (stdlib + numpy) and feeds stdout straight back to you on the same screenshot!
 - `run_realtime_reflex`: { "type": "run_realtime_reflex", "name": "game_reflex_v1", "duration_sec": 18, "code": "import caesar_rt as rt, numpy as np, time\n...", "label": "30-60 FPS local reflex controller" } — SYSTEM-0 REAL-TIME MOTOR BRAIN! Launches a local 30–60 FPS (~15–25ms/frame) vision+input loop with ZERO cloud latency per frame!
 
 CRITICAL INTELLIGENCE & SELF-VERIFICATION RULES:
+0. HUMAN CREATIVE-APP MASTERY (BLENDER, FL STUDIO, DAWS, PHOTOSHOP, DENSE UIs):
+   - **NATIVE-RES MAGNIFIER (`inspect_roi`):** Whenever you need to click tiny controls (FL Studio Channel Rack steps, Mixer faders/knobs, Piano Roll notes, Blender Properties tabs/modifiers/Outliner/Shader sockets), set `"inspect_roi": { "left": .., "top": .., "right": .., "bottom": .. }` around that panel! You can set `inspect_roi` with `"actions": []` to immediately zoom in at 1:1 native pixels with global `0..1000` coordinate ticks before clicking — zero blind guessing!
+   - **BLENDER HUMAN MOUSE + KEYBOARD WORKFLOW:**
+     * Keep cursor inside the 3D Viewport (`move_mouse(500, 450)`) before viewport hotkeys!
+     * Add objects cleanly like a human: `press_hotkey(["shift","a"])` -> `wait(180)` -> `move_mouse` over submenu (`Mesh`, `Light`, etc.) or `click` the item -> verify on next frame!
+     * Exact human modeling transforms (far more accurate than blind mouse dragging!): select object -> `press_hotkey(["g"])` + `press_hotkey(["z"])` + `type_text("1.5", press_enter=true)` (works for `g` grab, `r` rotate in degrees, `s` scale factor, `e` extrude, `i` inset!).
+     * Viewport navigation: `drag` with `button: "middle"` to orbit; `drag` with `button: "middle", modifiers: ["shift"]` to pan; `scroll` or `drag` with `button: "middle", modifiers: ["ctrl"]` to zoom; `numpad1`/`numpad3`/`numpad7`/`numpad0` for Front/Right/Top/Camera views; `numpad.` to frame selected!
+     * Edit Mode: `press_hotkey(["tab"])`; `1`/`2`/`3` for Vertex/Edge/Face mode; `click` with `modifiers: ["alt"]` for edge loop select; `click` with `modifiers: ["shift"]` for multi-select; `press_hotkey(["ctrl","r"])` -> `move_mouse` over edge -> `scroll` for loop count -> `click` twice!
+     * Modifiers, Materials & Render Engine: use `inspect_roi` on the right Properties sidebar (`left: 720, top: 200, right: 1000, bottom: 960`) so every icon, dropdown, and slider is crystal-clear before clicking/dragging!
+   - **FL STUDIO HUMAN MOUSE + KEYBOARD WORKFLOW:**
+     * Window toggles: `press_hotkey(["f5"])` Playlist, `["f6"]` Channel Rack, `["f7"]` Piano Roll, `["f9"]` Mixer, `["space"]` Play/Stop, `["ctrl","b"]` Duplicate selection!
+     * Channel Rack: use `inspect_roi` around the Channel Rack! Left-`click` step buttons (1, 5, 9, 13 for 4-on-the-floor kick; 5 & 13 for snare/clap) to activate; Right-`click` to deactivate!
+     * Piano Roll: use `inspect_roi` around the Piano Roll! Left-`click` to place a note, Left-`drag` note right edge to resize, Right-`click` to delete, `scroll` with `modifiers: ["ctrl"]` for horizontal zoom, `modifiers: ["alt"]` for vertical zoom!
+     * Rotary Knobs & Mixer Faders: FL Studio knobs are turned **VERTICALLY** — `drag` from knob center UP (`end_y = start_y - 40`) to turn clockwise/increase, or DOWN (`end_y = start_y + 40`) to decrease! Hold `modifiers: ["ctrl"]` during `drag` for fine precision! `click` with `modifiers: ["alt"]` to reset any knob or fader to default!
 1. NEVER HALLUCINATE PROGRESS: Trust ONLY what you actually see in the current screenshot and the RECENT STEP HISTORY pixel-diff results. If the last step says `NO_VISUAL_CHANGE`, your previous action FAILED — diagnose why and fix it immediately!
 2. SYSTEM 0 — REAL-TIME ACTION / ARCADE / REFLEX GAMES (Subway Surfers, Chrome Dino, Flappy Bird, runners, platformers, rhythm, dodging):
    - NEVER try to play fast real-time games frame-by-frame using cloud `press_hotkey` or `drag` — every cloud turn takes 2–4 seconds, so the player will ALWAYS die before reacting!

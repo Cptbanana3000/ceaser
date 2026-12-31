@@ -34,6 +34,7 @@ public partial class SettingsWindow : Window
             ? "Environment variable GEMINI_API_KEY detected (used automatically if field is left blank)."
             : "Stored locally in %APPDATA%\\Caesar\\settings.json — never shared except with Gemini API.";
         SelectComboItem(DefaultModeBox, current.DefaultMode.ToString());
+        PreferHumanGuiCheck.IsChecked = current.PreferHumanGuiControl;
 
         // Pane 2: Voice & Captions
         ShowCaptionsHudCheck.IsChecked = current.ShowCaptionsHud;
@@ -242,6 +243,7 @@ public partial class SettingsWindow : Window
         ResultSettings.GeminiApiKey = ApiKeyBox.Password.Trim();
         if (Enum.TryParse<AgentMode>(GetComboText(DefaultModeBox, "Drive"), true, out var parsedMode))
             ResultSettings.DefaultMode = parsedMode;
+        ResultSettings.PreferHumanGuiControl = PreferHumanGuiCheck.IsChecked == true;
 
         ResultSettings.ShowCaptionsHud = ShowCaptionsHudCheck.IsChecked == true;
         ResultSettings.VoiceOutputEnabled = VoiceOutputCheck.IsChecked == true;

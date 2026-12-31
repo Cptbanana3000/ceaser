@@ -52,6 +52,12 @@ public sealed class AppSettings
     public bool RequireConfirmForRiskyActions { get; set; } = true;
     public bool RequireConfirmForBlenderCode { get; set; } = false;
 
+    /// <summary>
+    /// When true (Skydive Human Mode, default), Caesar drives Blender, FL Studio, and all desktop apps
+    /// directly using real mouse clicks, hovers, drags, modifiers, and keyboard shortcuts instead of Python scripts.
+    /// </summary>
+    public bool PreferHumanGuiControl { get; set; } = true;
+
     public string BlenderBridgeHost { get; set; } = "127.0.0.1";
     public int BlenderBridgePort { get; set; } = 9876;
 
